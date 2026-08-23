@@ -56,6 +56,7 @@ services:
       - DB_DSN=postgres://postgres:password@postgres:5432/analytics?sslmode=disable
       - REDIS_DSN=redis://redis:6379
       - JWT_SECRET=${JWT_SECRET}
+      - QUEUE=stream
     depends_on:
       - redis
     networks:
@@ -79,6 +80,7 @@ services:
     environment:
       - REDIS_DSN=redis://redis:6379
       - DB_DSN=postgres://postgres:password@postgres:5432/analytics?sslmode=disable
+      - QUEUE=stream
     depends_on:
       migrate:
         condition: service_completed_successfully

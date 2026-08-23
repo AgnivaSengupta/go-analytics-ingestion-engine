@@ -8,10 +8,10 @@ import (
 
 func TestDeriveSourceTruthTable(t *testing.T) {
 	cases := []struct {
-		name      string
-		referrer  string
-		wantSrc   string
-		wantMed   string
+		name     string
+		referrer string
+		wantSrc  string
+		wantMed  string
 	}{
 		{"no referrer is direct", "", "direct", "none"},
 		{"whitespace referrer is direct", "   ", "direct", "none"},
@@ -65,9 +65,9 @@ func TestEnrichEventReferrerRulesWithoutUTM(t *testing.T) {
 
 func TestEnrichEventDeviceAndOS(t *testing.T) {
 	cases := []struct {
-		name        string
-		userAgent   string
-		wantDevice  string
+		name       string
+		userAgent  string
+		wantDevice string
 	}{
 		{"iphone is mobile", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1", "mobile"},
 		{"android is mobile", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36", "mobile"},

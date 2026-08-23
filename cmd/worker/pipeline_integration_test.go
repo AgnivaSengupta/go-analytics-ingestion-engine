@@ -27,7 +27,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func integrationPool(t *testing.T) *pgxpool.Pool {
+func integrationPool(t testing.TB) *pgxpool.Pool {
+	pool, _ := integrationPoolWithDSN(t)
+	return pool
+}
+
+// integrationPoolWithDSN also returns the throwaway database's DSN, for
+// tests that need their own connection (e.g. simulating a crashed process).
+func integrationPoolWithDSN(t testing.TB) (*pgxpool.Pool, string) {
 	t.Helper()
 
 	dsn := os.Getenv("INTEGRATION_DB_DSN")
@@ -59,17 +66,18 @@ func integrationPool(t *testing.T) *pgxpool.Pool {
 		}
 	})
 
-	pool, err := pgxpool.New(ctx, rewriteDSNDatabase(t, dsn, dbName))
+	itDSN := rewriteDSNDatabase(t, dsn, dbName)
+	pool, err := pgxpool.New(ctx, itDSN)
 	if err != nil {
 		t.Fatalf("connect pool: %v", err)
 	}
 	t.Cleanup(pool.Close)
 
 	applyMigrations(t, ctx, pool)
-	return pool
+	return pool, itDSN
 }
 
-func rewriteDSNDatabase(t *testing.T, dsn, dbName string) string {
+func rewriteDSNDatabase(t testing.TB, dsn, dbName string) string {
 	t.Helper()
 
 	parsed, err := url.Parse(dsn)
@@ -80,7 +88,7 @@ func rewriteDSNDatabase(t *testing.T, dsn, dbName string) string {
 	return parsed.String()
 }
 
-func applyMigrations(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+func applyMigrations(t testing.TB, ctx context.Context, pool *pgxpool.Pool) {
 	t.Helper()
 
 	files, err := filepath.Glob(filepath.Join("..", "..", "infra", "migrations", "*.up.sql"))
@@ -103,7 +111,7 @@ func applyMigrations(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 	}
 }
 
-func newValidEvent(t *testing.T, eventID, visitorID, sessionID, path string) analytics.Event {
+func newValidEvent(t testing.TB, eventID, visitorID, sessionID, path string) analytics.Event {
 	t.Helper()
 
 	event := analytics.Event{
@@ -126,7 +134,7 @@ func newValidEvent(t *testing.T, eventID, visitorID, sessionID, path string) ana
 	return event
 }
 
-func marshalMessage(t *testing.T, event analytics.Event) queuedMessage {
+func marshalMessage(t testing.TB, event analytics.Event) queuedMessage {
 	t.Helper()
 
 	raw, err := json.Marshal(event)
@@ -136,7 +144,7 @@ func marshalMessage(t *testing.T, event analytics.Event) queuedMessage {
 	return queuedMessage{Raw: raw}
 }
 
-func countRows(t *testing.T, ctx context.Context, pool *pgxpool.Pool, table string) int {
+func countRows(t testing.TB, ctx context.Context, pool *pgxpool.Pool, table string) int {
 	t.Helper()
 
 	var n int
@@ -190,7 +198,7 @@ func TestIntegrationProcessBatchWritesAndDeduplicates(t *testing.T) {
 	}
 
 	var deadReason string
-	if err := pool.QueryRow(ctx, `SELECT error_reason FROM dead_letter_events LIMIT 1`).Scan(&deadReason); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT failure_reason FROM dead_letter_events LIMIT 1`).Scan(&deadReason); err != nil {
 		t.Fatalf("read dead letter reason: %v", err)
 	}
 	if !strings.HasPrefix(deadReason, "validation_failed:") {
@@ -208,13 +216,17 @@ func TestIntegrationProcessBatchWritesAndDeduplicates(t *testing.T) {
 		t.Fatalf("expected session ended_at %s (GREATEST of events), got %s", want, endedAt.UTC().Format(time.RFC3339))
 	}
 
-	// Replay the identical batch: dedup must keep every canonical count flat.
-	// raw_events and dead_letter_events have no uniqueness constraints and are
-	// expected to grow on redelivery (documented v1 behavior).
+	// Replay the identical batch: the idempotency gate must keep EVERY table
+	// flat, raw_events included — a redelivered committed batch writes zero
+	// rows anywhere. Only dead_letter_events may grow (poison events are
+	// dead-lettered again; no uniqueness there until Phase 1.5).
 	processBatch(pool, batch, nil)
 
 	if got := countRows(t, ctx, pool, "events"); got != 3 {
 		t.Fatalf("after replay: expected 3 canonical events (dedup), got %d", got)
+	}
+	if got := countRows(t, ctx, pool, "raw_events"); got != 3 {
+		t.Fatalf("after replay: expected 3 raw events (gate blocks derivation), got %d", got)
 	}
 	if got := countRows(t, ctx, pool, "visitors"); got != 2 {
 		t.Fatalf("after replay: expected 2 visitors, got %d", got)
@@ -246,7 +258,7 @@ func TestIntegrationProcessBatchDeadLettersUnparseableMessages(t *testing.T) {
 	}
 
 	var deadReason string
-	if err := pool.QueryRow(ctx, `SELECT error_reason FROM dead_letter_events LIMIT 1`).Scan(&deadReason); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT failure_reason FROM dead_letter_events LIMIT 1`).Scan(&deadReason); err != nil {
 		t.Fatalf("read dead letter reason: %v", err)
 	}
 	if !strings.HasPrefix(deadReason, "parse_failed:") {

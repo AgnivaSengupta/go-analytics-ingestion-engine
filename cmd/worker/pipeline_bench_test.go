@@ -18,19 +18,19 @@ import (
 
 func benchEvent() analytics.Event {
 	event := analytics.Event{
-		EventID:    "evt_benchmark",
-		SiteID:     "site_1",
-		VisitorID:  "visitor_1",
-		SessionID:  "session_1",
-		EventName:  "page_view",
-		EventType:  "page",
-		OccurredAt: "2026-04-05T10:00:00Z",
-		ReceivedAt: "2026-04-05T10:00:01Z",
-		PageURL:    "https://papertrails.dev/posts/go-analytics",
-		PagePath:   "/posts/go-analytics",
-		Referrer:   "https://google.com/search?q=go",
-		UserAgent:  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
-		IPAddress:  "203.0.113.10",
+		EventID:       "evt_benchmark",
+		SiteID:        "site_1",
+		VisitorID:     "visitor_1",
+		SessionID:     "session_1",
+		EventName:     "page_view",
+		EventType:     "page",
+		OccurredAt:    "2026-04-05T10:00:00Z",
+		ReceivedAt:    "2026-04-05T10:00:01Z",
+		PageURL:       "https://papertrails.dev/posts/go-analytics",
+		PagePath:      "/posts/go-analytics",
+		Referrer:      "https://google.com/search?q=go",
+		UserAgent:     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+		IPAddress:     "203.0.113.10",
 		SchemaVersion: 1,
 	}
 	return event

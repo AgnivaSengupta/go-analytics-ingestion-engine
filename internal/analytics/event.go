@@ -32,6 +32,18 @@ type Event struct {
 	Context       map[string]any `json:"context,omitempty"`
 }
 
+// IdempotencyKey returns the identity under which an event is admitted to
+// durable storage. (site_id, event_id) is the system's explicit idempotency
+// boundary: the canonical events table admits each key at most once
+// (UNIQUE(site_id, event_id) + INSERT ... ON CONFLICT DO NOTHING), and every
+// derived write — raw payload, visitors, sessions, aggregate work — is gated
+// on admission. Redelivering an event (queue retry, consumer crash,
+// XAUTOCLAIM recovery) therefore produces exactly the durable state of
+// delivering it once.
+func (e Event) IdempotencyKey() string {
+	return e.SiteID + "|" + e.EventID
+}
+
 func (e *Event) Normalize(now time.Time, fallbackIP, fallbackUA string, allowGeneratedEventID bool) error {
 	now = now.UTC()
 

@@ -7,12 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"log"
-	"os"
 	"time"
 
 	"github.com/AgnivaSengupta/analytics-engine/internal/analytics"
 	"github.com/AgnivaSengupta/analytics-engine/internal/auth"
+	"github.com/AgnivaSengupta/analytics-engine/internal/config"
 	"github.com/AgnivaSengupta/analytics-engine/internal/metrics"
 	"github.com/AgnivaSengupta/analytics-engine/internal/query"
 	"github.com/AgnivaSengupta/analytics-engine/internal/queue"
@@ -79,26 +80,40 @@ type ProfileResponse struct {
 }
 
 func main() {
+	var flags config.Flags
+	flag.StringVar(&flags.ConfigFile, "config", "", "path to KEY=VALUE config file")
+	flag.StringVar(&flags.Mode, "mode", "", "embedded | distributed")
+	flag.StringVar(&flags.Queue, "queue", "", "stream | list")
+	flag.StringVar(&flags.DBDSN, "dsn", "", "Postgres DSN")
+	flag.StringVar(&flags.RedisDSN, "redis", "", "Redis DSN")
+	flag.StringVar(&flags.ListenAddr, "listen", "", "listen address (default :8080)")
+	flag.Parse()
 
-	jwtSecret := []byte(os.Getenv("JWT_SECRET"))
-	if len(jwtSecret) == 0 {
-		log.Fatal("JWT_SECRET is not set")
+	cfg, err := config.Load(flags)
+	if err != nil {
+		log.Fatalf("invalid configuration: %v", err)
 	}
 
-	if err := queue.InitRedis(); err != nil {
+	jwtSecret := []byte(cfg.JWTSecret)
+	if len(jwtSecret) == 0 {
+		log.Fatal("JWT_SECRET is not set (via env or config file)")
+	}
+
+	if err := queue.InitRedis(cfg.RedisDSN); err != nil {
 		log.Fatalf("Could not connect to redis: %v", err)
 	}
 	defer queue.Client.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	queue.StartBatcher(ctx)
 
-	dbURL := os.Getenv("DB_DSN")
-	if dbURL == "" {
-		dbURL = "postgres://postgres:password@localhost:5432/analytics?sslmode=disable"
+	var producer queue.Producer = queue.NewListQueue(queue.Client, queue.DefaultQueueName)
+	if cfg.Queue == config.QueueStream {
+		producer = queue.NewStreamQueue(queue.Client, queue.DefaultStreamName)
 	}
-	dbPool, err := pgxpool.New(context.Background(), dbURL)
+	queue.StartBatcher(ctx, producer)
+
+	dbPool, err := pgxpool.New(context.Background(), cfg.DBDSN)
 	if err != nil {
 		log.Fatalf("Unable to connect to database: %v", err)
 	}
@@ -106,8 +121,8 @@ func main() {
 
 	app := newApp(dbPool, jwtSecret)
 
-	log.Println("Ingestion Service running on port 8080")
-	log.Fatal(app.Listen(":8080"))
+	log.Printf("Ingestion Service running on %s (queue=%s)", cfg.ListenAddr, cfg.Queue)
+	log.Fatal(app.Listen(cfg.ListenAddr))
 }
 
 func newApp(db *pgxpool.Pool, jwtSecret []byte) *fiber.App {

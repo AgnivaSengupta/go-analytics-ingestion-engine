@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -11,9 +12,14 @@ import (
 
 var Client *redis.Client // public
 
-func InitRedis() error {
-	dsn := os.Getenv("REDIS_DSN")
-	if dsn == "" {
+// InitRedis connects the package-level Client. An empty dsn falls back to
+// REDIS_DSN and then localhost — callers that resolve configuration through
+// internal/config pass the resolved value explicitly.
+func InitRedis(dsn string) error {
+	if strings.TrimSpace(dsn) == "" {
+		dsn = os.Getenv("REDIS_DSN")
+	}
+	if strings.TrimSpace(dsn) == "" {
 		dsn = "redis://localhost:6379"
 	}
 
@@ -38,8 +44,4 @@ func InitRedis() error {
 	// Test connection
 
 	return fmt.Errorf("Failed to connect to redis: %v", err)
-}
-
-func InitReddis() error {
-	return InitRedis()
 }

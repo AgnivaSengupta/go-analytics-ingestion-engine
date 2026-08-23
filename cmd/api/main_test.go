@@ -17,7 +17,7 @@ func newIngestTestApp() *fiber.App {
 	app := fiber.New()
 	withAuthedSite := func(handler fiber.Handler) fiber.Handler {
 		return func(c *fiber.Ctx) error {
-		c.Locals("authed_site", auth.AuthedSite{SiteID: "site_1"})
+			c.Locals("authed_site", auth.AuthedSite{SiteID: "site_1"})
 			return handler(c)
 		}
 	}

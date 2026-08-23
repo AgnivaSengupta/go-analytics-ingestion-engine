@@ -71,6 +71,22 @@ const scenarioOptions = {
       ],
     },
   },
+  // Short matrix scenario for worker-count scaling runs (e2e-scale.sh):
+  // 1m ramp to 300 req/s, 3m hold, 30s release (~4.5m total).
+  scale: {
+    scale: {
+      executor: "ramping-arrival-rate",
+      startRate: 100,
+      timeUnit: "1s",
+      preAllocatedVUs: 100,
+      maxVUs: 1500,
+      stages: [
+        { target: 300, duration: "1m" },
+        { target: 300, duration: "3m" },
+        { target: 0, duration: "30s" },
+      ],
+    },
+  },
 };
 
 export const options = {
