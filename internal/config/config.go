@@ -46,6 +46,7 @@ const (
 type Config struct {
 	Mode       string // embedded | distributed
 	Queue      string // stream | list
+	Writer     string // v1 (relational derive) | v2 (aggregate tier)
 	DBDSN      string
 	RedisDSN   string
 	JWTSecret  string // API only; must be non-empty for cmd/api
@@ -59,6 +60,7 @@ type Flags struct {
 	ConfigFile string
 	Mode       string
 	Queue      string
+	Writer     string
 	DBDSN      string
 	RedisDSN   string
 	GeoIPPath  string
@@ -88,6 +90,7 @@ func Load(flags Flags) (Config, error) {
 	cfg := Config{
 		Mode:       strings.ToLower(resolve(flags.Mode, "MODE", ModeDistributed)),
 		Queue:      strings.ToLower(resolve(flags.Queue, "QUEUE", QueueList)),
+		Writer:     strings.ToLower(resolve(flags.Writer, "WRITER", "v2")),
 		DBDSN:      resolve(flags.DBDSN, "DB_DSN", defaultDBDSN),
 		RedisDSN:   resolve(flags.RedisDSN, "REDIS_DSN", defaultRedisDSN),
 		JWTSecret:  resolve("", "JWT_SECRET", ""),
@@ -99,6 +102,12 @@ func Load(flags Flags) (Config, error) {
 	case ModeEmbedded, ModeDistributed:
 	default:
 		return Config{}, fmt.Errorf("invalid MODE %q: want %q or %q", cfg.Mode, ModeEmbedded, ModeDistributed)
+	}
+
+	switch cfg.Writer {
+	case "v1", "v2":
+	default:
+		return Config{}, fmt.Errorf("invalid WRITER %q: want %q or %q", cfg.Writer, "v1", "v2")
 	}
 
 	switch cfg.Queue {

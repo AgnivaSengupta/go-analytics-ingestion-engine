@@ -2,8 +2,10 @@ package query
 
 import (
 	"context"
+	"sort"
 	"time"
 
+	"github.com/AgnivaSengupta/analytics-engine/internal/sketch"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -12,8 +14,8 @@ func GetSources(ctx context.Context, db *pgxpool.Pool, siteID string, from, to t
 		limit = 100
 	}
 
-	liveStart := liveWindowStart("day", time.Now().UTC())
-	aggregateTo := aggregateWindowEnd(to, liveStart)
+	fromMicro := from.UTC().UnixMicro()
+	toMicro := to.UTC().UnixMicro()
 
 	res := &SourcesResult{
 		SiteID: siteID,
@@ -25,40 +27,83 @@ func GetSources(ctx context.Context, db *pgxpool.Pool, siteID string, from, to t
 	}
 
 	query := `
-		WITH combined AS (
-			SELECT source, medium, campaign, referrer_host, visitors, sessions
-			FROM agg_source_daily
-			WHERE site_id = $1 AND day >= $2::date AND day < $3::date
-			UNION ALL
-			SELECT 
-				COALESCE(NULLIF(context->>'source', ''), 'direct') AS source,
-				COALESCE(NULLIF(context->>'medium', ''), 'none') AS medium,
-				COALESCE(NULLIF(context->>'campaign', ''), '(none)') AS campaign,
-				COALESCE(NULLIF(context->>'referrer_host', ''), '(direct)') AS referrer_host,
-				COUNT(DISTINCT visitor_id) AS visitors,
-				COUNT(DISTINCT session_id) AS sessions
-			FROM events
-			WHERE site_id = $1 AND occurred_at >= $4 AND occurred_at < $5
-			GROUP BY 1, 2, 3, 4
-		)
-		SELECT source, medium, campaign, referrer_host, SUM(visitors) as v, SUM(sessions) as s
-		FROM combined
-		GROUP BY 1, 2, 3, 4
-		ORDER BY v DESC
-		LIMIT $6
+		SELECT source, medium, campaign, views, events, visitors_hll
+		FROM agg2_sources_daily
+		WHERE site_id = $1 AND day >= $2 AND day < $3
 	`
 
-	rows, err := db.Query(ctx, query, siteID, from, aggregateTo, liveStart, to, limit)
+	rows, err := db.Query(ctx, query, siteID, fromMicro, toMicro)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
+	type sourceAccum struct {
+		source, medium, campaign string
+		events                   int64
+		hll                      *sketch.HyperLogLog
+	}
+	sourceMap := make(map[string]*sourceAccum)
+
 	for rows.Next() {
-		var s TopSource
-		if err := rows.Scan(&s.Source, &s.Medium, &s.Campaign, &s.Referrer, &s.Visitors, &s.Sessions); err == nil {
-			res.Sources = append(res.Sources, s)
+		var src, med string
+		var camp *string
+		var views, events int64
+		var hllBytes []byte
+
+		if err := rows.Scan(&src, &med, &camp, &views, &events, &hllBytes); err != nil {
+			return nil, err
 		}
+
+		c := ""
+		if camp != nil {
+			c = *camp
+		}
+
+		key := src + "|" + med + "|" + c
+		acc, ok := sourceMap[key]
+		if !ok {
+			acc = &sourceAccum{source: src, medium: med, campaign: c, hll: sketch.New()}
+			sourceMap[key] = acc
+		}
+		acc.events += events
+
+		var rowHLL sketch.HyperLogLog
+		if err := rowHLL.UnmarshalBinary(hllBytes); err == nil {
+			acc.hll.Merge(&rowHLL)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	list := make([]*sourceAccum, 0, len(sourceMap))
+	for _, acc := range sourceMap {
+		list = append(list, acc)
+	}
+
+	sort.Slice(list, func(i, j int) bool {
+		visI := list[i].hll.Estimate()
+		visJ := list[j].hll.Estimate()
+		if visI == visJ {
+			return list[i].events > list[j].events
+		}
+		return visI > visJ
+	})
+
+	if len(list) > limit {
+		list = list[:limit]
+	}
+
+	for _, acc := range list {
+		res.Sources = append(res.Sources, TopSource{
+			Source:   acc.source,
+			Medium:   acc.medium,
+			Campaign: acc.campaign,
+			Referrer: acc.source,
+			Visitors: int64(acc.hll.Estimate()),
+			Sessions: acc.events,
+		})
 	}
 
 	return res, nil

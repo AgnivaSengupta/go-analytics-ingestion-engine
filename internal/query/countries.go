@@ -2,8 +2,10 @@ package query
 
 import (
 	"context"
+	"sort"
 	"time"
 
+	"github.com/AgnivaSengupta/analytics-engine/internal/sketch"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -12,8 +14,8 @@ func GetCountries(ctx context.Context, db *pgxpool.Pool, siteID string, from, to
 		limit = 100
 	}
 
-	liveStart := liveWindowStart("day", time.Now().UTC())
-	aggregateTo := aggregateWindowEnd(to, liveStart)
+	fromMicro := from.UTC().UnixMicro()
+	toMicro := to.UTC().UnixMicro()
 
 	res := &CountriesResult{
 		SiteID: siteID,
@@ -25,42 +27,76 @@ func GetCountries(ctx context.Context, db *pgxpool.Pool, siteID string, from, to
 	}
 
 	query := `
-		WITH combined AS (
-			SELECT geo_country, pageviews, visitors, sessions
-			FROM agg_geo_daily
-			WHERE site_id = $1 AND day >= $2::date AND day < $3::date
-			UNION ALL
-			SELECT
-				COALESCE(NULLIF(context->>'geo_country', ''), 'Unknown') AS geo_country,
-				COUNT(*) FILTER (WHERE event_type = 'page' OR event_name = 'page_view') AS pageviews,
-				COUNT(DISTINCT visitor_id) AS visitors,
-				COUNT(DISTINCT session_id) AS sessions
-			FROM events
-			WHERE site_id = $1 AND occurred_at >= $4 AND occurred_at < $5
-			GROUP BY 1
-		)
-		SELECT geo_country, SUM(pageviews) AS pv, SUM(visitors) AS v, SUM(sessions) AS s
-		FROM combined
-		GROUP BY 1
-		ORDER BY v DESC, pv DESC
-		LIMIT $6
+		SELECT country, views, events, visitors_hll
+		FROM agg2_geo_daily
+		WHERE site_id = $1 AND day >= $2 AND day < $3
 	`
 
-	rows, err := db.Query(ctx, query, siteID, from, aggregateTo, liveStart, to, limit)
+	rows, err := db.Query(ctx, query, siteID, fromMicro, toMicro)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
+	type countryAccum struct {
+		country   string
+		pageviews int64
+		events    int64
+		hll       *sketch.HyperLogLog
+	}
+	countryMap := make(map[string]*countryAccum)
+
 	for rows.Next() {
-		var c TopCountry
-		if err := rows.Scan(&c.Country, &c.Pageviews, &c.Visitors, &c.Sessions); err != nil {
+		var country string
+		var views, events int64
+		var hllBytes []byte
+
+		if err := rows.Scan(&country, &views, &events, &hllBytes); err != nil {
 			return nil, err
 		}
-		res.Countries = append(res.Countries, c)
+
+		acc, ok := countryMap[country]
+		if !ok {
+			acc = &countryAccum{country: country, hll: sketch.New()}
+			countryMap[country] = acc
+		}
+		acc.pageviews += views
+		acc.events += events
+
+		var rowHLL sketch.HyperLogLog
+		if err := rowHLL.UnmarshalBinary(hllBytes); err == nil {
+			acc.hll.Merge(&rowHLL)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+
+	list := make([]*countryAccum, 0, len(countryMap))
+	for _, acc := range countryMap {
+		list = append(list, acc)
+	}
+
+	sort.Slice(list, func(i, j int) bool {
+		visI := list[i].hll.Estimate()
+		visJ := list[j].hll.Estimate()
+		if visI == visJ {
+			return list[i].pageviews > list[j].pageviews
+		}
+		return visI > visJ
+	})
+
+	if len(list) > limit {
+		list = list[:limit]
+	}
+
+	for _, acc := range list {
+		res.Countries = append(res.Countries, TopCountry{
+			Country:   acc.country,
+			Pageviews: acc.pageviews,
+			Visitors:  int64(acc.hll.Estimate()),
+			Sessions:  acc.events,
+		})
 	}
 
 	return res, nil

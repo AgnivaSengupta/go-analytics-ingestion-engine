@@ -242,6 +242,10 @@ func isBusyGroup(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "BUSYGROUP")
 }
 
+func isNoGroup(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "NOGROUP")
+}
+
 // Run implements BatchConsumer: it consumes the stream until ctx is
 // canceled, invoking handle with each entry's events and acknowledging only
 // entries whose handler returned nil.
@@ -284,6 +288,11 @@ func (q *StreamQueue) Run(ctx context.Context, handle BatchHandler) error {
 			}
 			if ctx.Err() != nil {
 				return nil
+			}
+			if isNoGroup(err) {
+				_ = q.EnsureGroup(ctx)
+				time.Sleep(pushBaseDelay)
+				continue
 			}
 			log.Printf("stream read failed: %v", err)
 			time.Sleep(pushBaseDelay)

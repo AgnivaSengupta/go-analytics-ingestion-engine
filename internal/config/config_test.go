@@ -27,6 +27,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Queue != QueueList {
 		t.Fatalf("expected default queue list (v1 compatibility), got %q", cfg.Queue)
 	}
+	if cfg.Writer != "v2" {
+		t.Fatalf("expected default writer v2, got %q", cfg.Writer)
+	}
 	if cfg.DBDSN != defaultDBDSN {
 		t.Fatalf("unexpected default DSN: %q", cfg.DBDSN)
 	}

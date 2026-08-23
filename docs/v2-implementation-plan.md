@@ -84,6 +84,8 @@ Critical path: 0 → 1 → 2 → 3 → 4 → 5 → 6 → 7. Dashboard tasks in 6
 
 ## Phase 3 — v2 write path & schema (the "blazingly fast" core)
 
+**Progress (round 1):** 3.1 ✅ (baseline frozen in benchmarks/WRITEPATH.md), 3.2 ✅ (docs/WRITE-PATH.md amplification map), 3.3 ✅ (internal/sketch HLL: 2^12×6-bit dense, ±2.16% @1M, merge/idempotency property-tested — including a caught-and-fixed FNV high-bits avalanche bug), 3.4/3.5 ✅ (migration 000009: events_v2/sessions_v2/agg2_* tier with visitors_hll, share_tokens, site settings; unpartitioned deliberately — global UNIQUE(site_id,event_id) IS the idempotency boundary; btree+BRIN both created pending the 3.5 shoot-out), 3.6/3.7 ✅ (internal/storage Writer + Postgres pipeline: COPY→gate RETURNING→in-memory reduce→sorted session upserts→advisory-locked lock/read/merge/upsert aggregates→COMMIT; worker wires via WRITER=v2), 3.9 core ✅ (replay = zero delta INCLUDING identical HLL bytes; 4 concurrent writers = exact counts, ~200 visitors, zero deadlocks). Next: 3.8 (session in-tx vs deferred benchmark), 3.10 importer, 3.11 parallel-run, 3.12+ scheduler jobs.
+
 **Goal: typed schema, write-time aggregation with HLL sketches, and the cron/work-queue subsystem deleted. This is the biggest phase — do it in strict order.**
 
 - [ ] **3.1 HLL sketch module** (`internal/sketch`): implement or adopt dense HLL (2^12 registers, ~1 KB), ops: `New`, `Add(hash8)`, `Merge`, `Estimate`, `MarshalBinary`/`UnmarshalBinary`. Property tests: merge associativity/commutativity, estimate error < 2.5% at 1M uniques, round-trip serialize.

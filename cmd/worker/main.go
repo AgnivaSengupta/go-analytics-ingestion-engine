@@ -20,6 +20,7 @@ import (
 	"github.com/AgnivaSengupta/analytics-engine/internal/enrich"
 	"github.com/AgnivaSengupta/analytics-engine/internal/metrics"
 	"github.com/AgnivaSengupta/analytics-engine/internal/queue"
+	"github.com/AgnivaSengupta/analytics-engine/internal/storage"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/oschwald/geoip2-golang"
@@ -51,6 +52,7 @@ func main() {
 	flag.StringVar(&flags.DBDSN, "dsn", "", "Postgres DSN")
 	flag.StringVar(&flags.RedisDSN, "redis", "", "Redis DSN")
 	flag.StringVar(&flags.GeoIPPath, "geoip", "", "path to GeoLite2 mmdb")
+	flag.StringVar(&flags.Writer, "writer", "", "v1 | v2 write path")
 	metricsAddr := flag.String("metrics", ":9091", `Prometheus metrics endpoint; "off" disables`)
 	flag.Parse()
 
@@ -80,13 +82,13 @@ func main() {
 	serveWorkerMetrics(*metricsAddr, dbPool, cfg.Queue)
 
 	if cfg.Queue == config.QueueStream {
-		runStreamConsumer(dbPool, geoDB)
+		runStreamConsumer(dbPool, geoDB, cfg.Writer)
 		return
 	}
 
 	log.Println("Worker started. Listening for events...")
 	consumer := queue.NewListQueue(queue.Client, queueName)
-	processQueue(dbPool, geoDB, consumer)
+	processQueue(dbPool, geoDB, consumer, cfg.Writer)
 }
 
 // serveWorkerMetrics exposes the Prometheus registry on addr ("" or "off"
@@ -172,7 +174,7 @@ func sampleGauges(db *pgxpool.Pool, transport string) {
 // runStreamConsumer consumes the stream transport (QUEUE=stream). The
 // commit-before-ack invariant: StreamQueue.Run acknowledges an entry only
 // after processBatch reports every event durably stored or dead-lettered.
-func runStreamConsumer(db *pgxpool.Pool, geoDB *geoip2.Reader) {
+func runStreamConsumer(db *pgxpool.Pool, geoDB *geoip2.Reader, writerKind string) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -180,12 +182,20 @@ func runStreamConsumer(db *pgxpool.Pool, geoDB *geoip2.Reader) {
 		queue.WithDeadLetter(streamDeadLetter(db)),
 	)
 
+	var v2Writer *storage.PostgresWriter
+	if writerKind == "v2" {
+		v2Writer = storage.NewPostgresWriter(db)
+	}
+
 	handler := func(ctx context.Context, events [][]byte) error {
+		metrics.RecordWorkerRead(len(events))
+		if v2Writer != nil {
+			return processBatchV2(ctx, db, v2Writer, events, geoDB)
+		}
 		batch := make([]queuedMessage, len(events))
 		for i, raw := range events {
 			batch[i] = queuedMessage{Raw: raw}
 		}
-		metrics.RecordWorkerRead(len(events))
 		return processBatch(db, batch, geoDB)
 	}
 
@@ -194,6 +204,105 @@ func runStreamConsumer(db *pgxpool.Pool, geoDB *geoip2.Reader) {
 		log.Fatalf("stream consumer stopped: %v", err)
 	}
 	log.Println("Shutting down worker...")
+}
+
+// processBatchV2 runs the V2 write path: parse/validate/enrich, map to the
+// typed storage event, and hand the whole batch to the storage writer
+// (COPY → gate → in-memory aggregate reduce → merge) in one transaction.
+func processBatchV2(ctx context.Context, db *pgxpool.Pool, writer *storage.PostgresWriter, events [][]byte, geoDB *geoip2.Reader) error {
+	mapped := make([]storage.Event, 0, len(events))
+	siteIDs := make([]string, 0, len(events))
+	eventIDs := make([]string, 0, len(events))
+	for _, raw := range events {
+		var event analytics.Event
+		if err := json.Unmarshal(raw, &event); err != nil {
+			if dlqErr := persistDeadLetter(ctx, db, nil, raw, "parse_failed", "parse_failed: "+err.Error(), 1); dlqErr != nil {
+				return dlqErr
+			}
+			continue
+		}
+		if err := event.Validate(); err != nil {
+			if dlqErr := persistDeadLetter(ctx, db, &event, raw, "validation_failed", "validation_failed: "+err.Error(), 1); dlqErr != nil {
+				return dlqErr
+			}
+			continue
+		}
+		enriched, err := enrichEvent(event, geoDB)
+		if err != nil {
+			if dlqErr := persistDeadLetter(ctx, db, &enriched, raw, "enrichment_failed", "enrichment_failed: "+err.Error(), 1); dlqErr != nil {
+				return dlqErr
+			}
+			continue
+		}
+		mapped = append(mapped, mapToV2(enriched))
+		siteIDs = append(siteIDs, enriched.SiteID)
+		eventIDs = append(eventIDs, enriched.EventID)
+	}
+	if len(mapped) == 0 {
+		return nil
+	}
+	if _, err := writer.WriteBatch(ctx, mapped); err != nil {
+		return err
+	}
+	if len(siteIDs) > 0 {
+		if tag, err := db.Exec(ctx, markReplayedSQL, siteIDs, eventIDs); err == nil {
+			metrics.EventsReplayedTotal.Add(tag.RowsAffected())
+		}
+	}
+	return nil
+}
+
+// mapToV2 projects an enriched pipeline event onto the typed V2 fact.
+func mapToV2(e analytics.Event) storage.Event {
+	occurred, _ := e.OccurredAtTime()
+	received, _ := e.ReceivedAtTime()
+	return storage.Event{
+		SiteID:     e.SiteID,
+		EventID:    e.EventID,
+		Name:       eventName(e),
+		Host:       enrich.Host(e.PageURL),
+		Path:       e.PagePath,
+		Title:      titleOf(e),
+		RefHost:    enrich.Host(e.Referrer),
+		Source:     ctxString(e.Context, "source"),
+		Medium:     ctxString(e.Context, "medium"),
+		Campaign:   ctxString(e.Context, "campaign"),
+		Country:    ctxString(e.Context, "geo_country"),
+		OS:         ctxString(e.Context, "os_name"),
+		Browser:    browserOf(e),
+		Device:     ctxString(e.Context, "device_type"),
+		Visitor:    e.VisitorID,
+		Session:    e.SessionID,
+		OccurredAt: occurred.UnixMicro(),
+		ReceivedAt: received.UnixMicro(),
+	}
+}
+
+func eventName(e analytics.Event) string {
+	if e.EventName == "page_view" || e.EventName == "pageview" {
+		return "pageview"
+	}
+	return e.EventName
+}
+
+func titleOf(e analytics.Event) string {
+	if v, ok := e.Properties["title"].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func browserOf(e analytics.Event) string {
+	return ctxString(e.Context, "browser")
+}
+
+func ctxString(m map[string]any, key string) string {
+	if v, ok := m[key]; ok {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
 }
 
 // streamDeadLetter persists every event of an exhausted delivery to
@@ -227,7 +336,7 @@ func openGeoDB(path string) (*geoip2.Reader, error) {
 	return geoip2.Open(path)
 }
 
-func processQueue(db *pgxpool.Pool, geoDB *geoip2.Reader, consumer queue.Consumer) {
+func processQueue(db *pgxpool.Pool, geoDB *geoip2.Reader, consumer queue.Consumer, writerKind string) {
 	var batch []queuedMessage
 	ticker := time.NewTicker(batchTimeout)
 	defer ticker.Stop()
@@ -236,18 +345,37 @@ func processQueue(db *pgxpool.Pool, geoDB *geoip2.Reader, consumer queue.Consume
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
+	var v2Writer *storage.PostgresWriter
+	if writerKind == "v2" {
+		v2Writer = storage.NewPostgresWriter(db)
+	}
+
+	execBatch := func(b []queuedMessage) error {
+		if len(b) == 0 {
+			return nil
+		}
+		if v2Writer != nil {
+			rawEvents := make([][]byte, len(b))
+			for i, m := range b {
+				rawEvents[i] = m.Raw
+			}
+			return processBatchV2(ctx, db, v2Writer, rawEvents, geoDB)
+		}
+		return processBatch(db, b, geoDB)
+	}
+
 	for {
 		select {
 		case <-sigChan:
 			log.Println("Shutting down worker...")
 			if len(batch) > 0 {
-				_ = processBatch(db, batch, geoDB)
+				_ = execBatch(batch)
 			}
 			return
 		case <-ticker.C:
 			if len(batch) > 0 {
 				log.Printf("Timeout reached. Processing %d queued events.", len(batch))
-				_ = processBatch(db, batch, geoDB)
+				_ = execBatch(batch)
 				batch = batch[:0]
 			}
 		default:
@@ -261,7 +389,7 @@ func processQueue(db *pgxpool.Pool, geoDB *geoip2.Reader, consumer queue.Consume
 
 			if len(batch) >= batchSize {
 				log.Printf("Batch full. Processing %d queued events.", len(batch))
-				_ = processBatch(db, batch, geoDB)
+				_ = execBatch(batch)
 				batch = nil
 			}
 		}

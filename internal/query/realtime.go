@@ -26,15 +26,15 @@ func getRealtime(ctx context.Context, db realtimeQuerier, siteID string, now tim
 		GeneratedAt:   now.UTC(),
 	}
 
-	cutoff := now.UTC().Add(-30 * time.Minute)
+	cutoff := now.UTC().Add(-30 * time.Minute).UnixMicro()
 
-	// Quick stats
+	// Quick stats from events_v2
 	statsQuery := `
 		SELECT 
-			COUNT(DISTINCT visitor_id),
-			COUNT(*) FILTER (WHERE event_type = 'page' OR event_name = 'page_view'),
+			COUNT(DISTINCT visitor),
+			COUNT(*) FILTER (WHERE name = 'pageview'),
 			COUNT(*)
-		FROM events
+		FROM events_v2
 		WHERE site_id = $1 AND occurred_at >= $2
 	`
 	if err := db.QueryRow(ctx, statsQuery, siteID, cutoff).Scan(
@@ -47,9 +47,9 @@ func getRealtime(ctx context.Context, db realtimeQuerier, siteID string, now tim
 
 	// Top pages
 	pagesQuery := `
-		SELECT page_path, COUNT(*)
-		FROM events
-		WHERE site_id = $1 AND occurred_at >= $2 AND (event_type = 'page' OR event_name = 'page_view')
+		SELECT path, COUNT(*)
+		FROM events_v2
+		WHERE site_id = $1 AND occurred_at >= $2 AND name = 'pageview'
 		GROUP BY 1
 		ORDER BY 2 DESC
 		LIMIT 10
@@ -68,9 +68,9 @@ func getRealtime(ctx context.Context, db realtimeQuerier, siteID string, now tim
 
 	// Top referrers
 	refQuery := `
-		SELECT referrer, COUNT(*)
-		FROM events
-		WHERE site_id = $1 AND occurred_at >= $2 AND referrer IS NOT NULL AND referrer != ''
+		SELECT ref_host, COUNT(*)
+		FROM events_v2
+		WHERE site_id = $1 AND occurred_at >= $2 AND ref_host IS NOT NULL AND ref_host != ''
 		GROUP BY 1
 		ORDER BY 2 DESC
 		LIMIT 10

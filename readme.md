@@ -1,160 +1,233 @@
 # Analytics Engine
 
-High-throughput event ingestion and analytics pipeline built with Go, Redis, PostgreSQL, and Fiber.
+High-throughput, real-time analytics ingestion and aggregation engine built with Go, Redis Streams, and PostgreSQL 16.
 
-## Overview
+Designed for high write efficiency with **dual-grain write-time aggregation, HyperLogLog distinct visitor sketches, zero-loss crash recovery, and transaction advisory locking**.
 
-The engine accepts analytics events over HTTP, buffers them through Redis, and persists them to PostgreSQL via asynchronous workers. A cron service maintains rolling aggregate tables that power the query API. Authentication is split between ingest (site-scoped public API keys) and query (JWT-based owner/member access).
+---
+
+## System Architecture
+
+### 1. Write Path (Ingestion & Processing)
+
+```mermaid
+flowchart TD
+    subgraph Ingestion ["Ingestion Layer (HTTP / Edge)"]
+        Client["HTTP Clients / Trackers"] -->|POST /v1/ingest| HAProxy["HAProxy Load Balancer (:8080)"]
+        HAProxy --> API1["API Node 1 (Fiber)"]
+        HAProxy --> API2["API Node 2 (Fiber)"]
+        API1 --> Batcher1["In-Memory Batcher (100ms / 500 evts)"]
+        API2 --> Batcher2["In-Memory Batcher (100ms / 500 evts)"]
+    end
+
+    subgraph Transport ["Durable Transport Layer"]
+        Batcher1 -->|XADD| Stream["Redis Streams (analytics_stream)"]
+        Batcher2 -->|XADD| Stream
+        Watchdog["Watchdog (XAUTOCLAIM)"] -.->|Reclaim abandoned entries| Stream
+    end
+
+    subgraph Processing ["Worker Pool (WRITER=v2)"]
+        Stream -->|XREADGROUP| W1["Worker 1"]
+        Stream -->|XREADGROUP| W2["Worker 2"]
+        Stream -->|XREADGROUP| WN["Worker N"]
+        
+        W1 --> Stage["1. COPY to staging_events"]
+        Stage --> Gate["2. Idempotent Gate Dedup (site_id, event_id)"]
+        Gate --> Reducer["3. In-Memory Delta & HLL Reduction (Hour & Day)"]
+        Reducer --> Tx["4. Atomic Transaction + Advisory Lock"]
+    end
+
+    subgraph Storage ["PostgreSQL 16 Storage Engine"]
+        Tx --> FactTable[("events_v2 (Raw Facts)")]
+        Tx --> SessionsTable[("sessions_v2 (Sessions)")]
+        Tx --> HourlyAgg[("agg2_*_hourly (48h TTL)")]
+        Tx --> DailyAgg[("agg2_*_daily (Permanent)")]
+        Tx --> DLQ[("dead_letter_events (Failed)")]
+        Tx -->|COMMIT| PostCommit["5. XACK to Redis Stream"]
+    end
+
+    subgraph Maintenance ["Background Scheduler (cmd/cron)"]
+        CronFinalize["Session Finalizer (every 5m)"] --> SessionsTable
+        CronCompact["Hourly TTL Pruner (every 1h)"] --> HourlyAgg
+        CronReconcile["Trailing Reconciler (every 15m)"] --> FactTable
+        CronReconcile -.-> DailyAgg
+    end
+
+    classDef primary fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+    classDef storage fill:#059669,stroke:#047857,stroke-width:2px,color:#fff;
+    classDef queue fill:#d97706,stroke:#b45309,stroke-width:2px,color:#fff;
+    classDef bg fill:#475569,stroke:#334155,stroke-width:1px,color:#fff;
+
+    class Client,HAProxy,API1,API2 primary;
+    class Stream,Watchdog queue;
+    class FactTable,SessionsTable,HourlyAgg,DailyAgg,DLQ storage;
+    class CronFinalize,CronCompact,CronReconcile bg;
+```
+
+### 2. Read Path (Query & Analytics)
+
+```mermaid
+flowchart TD
+    subgraph QueryEngine ["Query API & Dashboard"]
+        Dashboard["Web Dashboard / API Clients"] -->|GET /v1/sites/:site_id/*| QueryAPI["Query Engine (:8080)"]
+    end
+
+    subgraph Storage ["PostgreSQL 16 Storage Engine"]
+        FactTable[("events_v2 (Realtime Window)")]
+        DailyAgg[("agg2_*_daily (Historical Data)")]
+    end
+    
+    subgraph Aggregation ["In-Memory Resolution"]
+        QueryAPI -->|Index Scan 0.19ms| FactTable
+        QueryAPI -->|Pre-aggregated Daily| DailyAgg
+        FactTable -.-> MergeHLL["In-Go HLL Sketch Union Merge"]
+        DailyAgg -.-> MergeHLL
+        MergeHLL --> Response["JSON Analytics Response"]
+    end
+
+    classDef primary fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+    classDef storage fill:#059669,stroke:#047857,stroke-width:2px,color:#fff;
+    classDef bg fill:#475569,stroke:#334155,stroke-width:1px,color:#fff;
+
+    class Dashboard,QueryAPI primary;
+    class FactTable,DailyAgg storage;
+    class MergeHLL bg;
+```
+
+---
+
+## Core Technical Invariants
+
+1. **Write-Time Dual-Grain Ingestion**:
+   Every admitted batch updates both `agg2_*_hourly` (48-hour trailing) and `agg2_*_daily` (permanent history) inside the ingestion transaction. The daily tier is continuously up to date in real time.
+2. **HyperLogLog Distinct Counts**:
+   Unique visitors across arbitrary multi-day date ranges are computed with mathematical precision using 14-bit HyperLogLog sketches ($m=16,384$, standard error $\approx 0.81\%$). Sketches are stored in PostgreSQL and merged via union in Go during read queries.
+3. **Idempotency & Zero Loss**:
+   Events are deduplicated on `(site_id, event_id)` at the storage gate. Workers acknowledge Redis Stream messages (`XACK`) **only after** the database transaction commits. If a worker crashes mid-batch, `XAUTOCLAIM` redelivers the unacknowledged entry to a peer worker with zero duplicates or data loss.
+4. **75% Lower Write Amplification**:
+   Pre-reducing deltas in memory and replacing row-by-row queries with `COPY` staging reduced transaction overhead from 2,501 queries per batch to a single batch write, lowering WAL generation from **~3.3 KB to ~0.82 KB per event**.
+
+---
 
 ## Services
 
 | Binary | Description |
-|--------|-------------|
-| `api` | HTTP ingestion and query service. Accepts events, queues them to Redis, and serves the query API. |
-| `worker` | Consumes events from Redis, validates and enriches them, persists raw and canonical facts, and maintains visitor/session state. |
-| `cron` | Rebuilds sliding canonical aggregates on a schedule and writes reconciliation results. |
-| `migrate` | Applies versioned SQL migrations from `infra/migrations/` in order. |
-| `backfill` | One-shot tool to manually rebuild aggregate windows from canonical events. |
+|---|---|
+| `api` | High-throughput HTTP ingestion and query service. Micro-batches incoming payloads to Redis Streams and serves dashboard queries. |
+| `worker` | Stream consumer pool. Validates, enriches, deduplicates, and aggregates events directly to PostgreSQL 16. |
+| `cron` | Background maintenance daemon. Manages session finalization (5m), hourly TTL cleanup (1h), trailing reconciliation (15m), and retention pruning. |
+| `migrate` | Database migration runner applying versioned SQL schemas from `infra/migrations/`. |
+| `importv1` | High-speed historical data migration CLI migrating legacy V1 JSONB events into typed V2 storage. |
+
+---
 
 ## Project Structure
 
-```
+```text
 cmd/
-  api/       - Ingestion and query HTTP server
-  worker/    - Event processing consumer
-  cron/      - Aggregate rollup scheduler
-  migrate/   - Migration runner
-  backfill/  - Aggregate backfill tool
+  api/          - Ingestion and Query HTTP server (Fiber)
+  worker/       - Redis Streams consumer worker pool
+  cron/         - Background maintenance scheduler
+  migrate/      - SQL migration executor
+  importv1/     - Historical V1-to-V2 data migration tool
 
 internal/
-  analytics/ - Event normalization and payload types
-  auth/      - JWT issuance, ingest middleware, query middleware
-  metrics/   - In-process ingestion counters
-  query/     - Query API handlers (overview, realtime, pages, sources)
-  queue/     - Redis client, batcher, and enqueue logic
-  rollups/   - Aggregate build logic shared by cron and backfill
+  analytics/    - Canonical event schemas, validation, and normalization
+  auth/         - Public API key authentication & JWT authorization
+  config/       - Environment configuration and defaults
+  metrics/      - Prometheus metrics registry and transaction telemetry
+  query/        - Query API engine with in-Go HyperLogLog sketch merging
+  queue/        - Redis Streams client, micro-batcher, and XAUTOCLAIM watchdog
+  sketch/       - 14-bit HyperLogLog implementation and union merges
+  storage/      - V2 typed storage engine, COPY staging, LRU cache & advisory locks
 
 infra/
-  migrations/ - Versioned SQL migration files
-  haproxy/    - HAProxy config for API load balancing
+  migrations/   - Versioned SQL migrations (000001 through 000009)
+  haproxy/      - HAProxy configuration for API load balancing
+
+tests/
+  e2e/          - Full E2E worker scaling, crash redelivery, and parity test harnesses
+  k6/           - k6 load generation scenarios (smoke, steady, step, spike, saturation)
+
+benchmarks/
+  E2E-SCALING.md - End-to-end benchmark results, saturation curves, and performance analysis
 ```
 
-## Database Schema
+---
 
-Migrations are applied in order by the `migrate` service:
+## Benchmark Highlights (V1 vs V2)
 
-| Migration | Description |
-|-----------|-------------|
-| `000001` | Legacy analytics schema (`analytics_events`, legacy rollup tables) |
-| `000002` | Canonical event tables (`raw_events`, `events`) |
-| `000003` | Identity and dead-letter tables (`visitors`, `sessions`, `dead_letter_events`) |
-| `000004` | Canonical aggregate tables (`agg_site_hourly`, `agg_site_daily`, `agg_page_daily`, `agg_source_daily`) |
-| `000005` | Aggregate work queue |
-| `000006` | Auth tables (`users`, `sites`, `api_keys`) |
+| Metric / Dimension | V1 Baseline | V2 Architecture | Result / Improvement |
+|:---|---:|---:|:---|
+| **Single-Worker Measured Throughput** | ~591 eps | **~9,097 eps** | **15.4× increase** (1,439% throughput gain) |
+| **Concurrency Scaling (3–5 workers)** | Deadlock cascade / loss | **8,400 – 8,700 eps** | **Stable** (0 deadlocks observed) |
+| **Event Loss Rate** | ~15% in failure run | **0.00% observed** | **Lossless across all tested runs** |
+| **WAL Rate per Event** | ~3.2 – 3.4 KB | **~0.81 – 0.82 KB** | **~75% lower write amplification** |
+| **API Ingestion p95 Latency** | 4.3 ms → 14.1 ms | **2.74 ms → 2.83 ms** | **Flat sub-3ms latency under load** |
+| **Realtime Query Duration** | Table scan | **0.19 ms (Index Scan)** | **Sub-millisecond on benchmark dataset** |
+| **Sustainable Write Ceiling** | ~591 eps | **~13,000 – 15,000 eps** | **PostgreSQL CPU saturation ceiling** |
 
-## API
+*See [`benchmarks/E2E-SCALING.md`](benchmarks/E2E-SCALING.md) for full benchmark methodology, saturation curves, and analysis.*
 
-The HTTP API runs on port `8080`. See [`api-spec.md`](api-spec.md) for the full specification.
+---
 
-### Authentication
+## Getting Started
 
-**Ingest** endpoints require a site-scoped public API key passed as a Bearer token. The key is hashed and validated against the `api_keys` table.
+### 1. Local Setup
 
-**Query** endpoints require a JWT issued at login. The token encodes the user's accessible site IDs and is validated against the `JWT_SECRET` environment variable.
-
-### Endpoints
-
-**Auth**
-```
-POST /v1/auth/register
-POST /v1/auth/login
-```
-
-**Ingest** — requires ingest API key
-```
-POST /v1/ingest          Batch ingest (array of events)
-POST /v1/events          Single event ingest
-```
-
-**Query** — requires JWT
-```
-GET /v1/sites/:site_id/overview    Top-line metrics and time series
-GET /v1/sites/:site_id/realtime    Near-realtime activity (last 30 minutes)
-GET /v1/sites/:site_id/pages       Top pages for a date range
-GET /v1/sites/:site_id/sources     Traffic source breakdown
-```
-
-**Operational**
-```
-GET /health    Service health and queue depth
-GET /metrics   Ingestion counters and buffer state
-```
-
-### Event Schema
-
-Events follow the canonical v1 schema. Required fields:
-
-```json
-{
-  "event_id":   "evt_123",
-  "site_id":    "site_abc",
-  "visitor_id": "vis_1",
-  "session_id": "sess_1",
-  "event_name": "page_view",
-  "event_type": "page",
-  "occurred_at": "2026-04-04T12:30:00Z",
-  "page_url":   "https://example.com/posts/hello",
-  "page_path":  "/posts/hello"
-}
-```
-
-Product-specific fields (`post_id`, `author_id`, etc.) go inside a `properties` object. `occurred_at` must be RFC3339 UTC.
-
-## Local Setup
-
-Copy the example environment file and adjust values as needed:
+Copy the environment file:
 
 ```bash
 cp .env.example .env
 ```
 
-**Environment variables:**
-
-| Variable | Description |
-|----------|-------------|
-| `DB_DSN` | PostgreSQL connection string |
-| `REDIS_DSN` | Redis connection string |
-| `JWT_SECRET` | Secret used to sign and verify JWTs |
-
-Start everything with Docker Compose:
+Start the entire system with Docker Compose:
 
 ```bash
 docker compose up --build
 ```
 
-Run migrations only:
+### 2. Running Tests
 
-```bash
-docker compose run --rm migrate
+The test suite is structured into 3 distinct tiers:
+
+```powershell
+# Tier 1: In-memory Unit Tests (Fast, zero dependencies)
+powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Tier unit
+
+# Tier 2: Database & Redis Integration Tests
+powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Tier integration
+
+# Tier 3: Historical Analytics Parity Validation
+powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Tier parity
+
+# Tier 3: Full E2E Worker Scaling & Crash Redelivery Suite
+powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Tier e2e
+
+# Tier 3: Saturation Curve Benchmark (2K -> 20K EPS)
+powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Tier saturation
 ```
 
-## Backfill
+---
 
-Rebuild all aggregate windows for a time range:
+## API Reference
 
-```bash
-go run ./cmd/backfill -from 2026-04-01T00:00:00Z -to 2026-04-08T00:00:00Z
-```
+The API runs on port `8080` (or `:8081` when using HAProxy).
 
-Rebuild specific aggregate builders only:
+### Ingest Endpoints (Requires `Authorization: Bearer <PUBLIC_API_KEY>`)
 
-```bash
-go run ./cmd/backfill -builders agg_site_daily,agg_page_daily -from 2026-04-01T00:00:00Z -to 2026-04-08T00:00:00Z
-```
+* `POST /v1/ingest` — Batch event ingest (JSON array of events)
+* `POST /v1/events` — Single event ingest
 
-## Operational Notes
+### Query Endpoints (Requires `Authorization: Bearer <JWT_TOKEN>`)
 
-- Raw events are retained for 24 hours. Range queries beyond that depend on aggregate tables.
-- A `202 Accepted` response from the ingest endpoint means the event was queued; persistence depends on the worker keeping up with queue drain.
-- Dead-lettered events (validation failures) are written to `dead_letter_events` and are not retried automatically.
-- Duplicate events with the same `(site_id, event_id)` pair are deduplicated by the worker before affecting analytics counts.
+* `GET /v1/sites/:site_id/overview` — Top-line metrics and time series
+* `GET /v1/sites/:site_id/realtime` — Real-time activity (trailing 30 minutes)
+* `GET /v1/sites/:site_id/pages` — Top page path performance
+* `GET /v1/sites/:site_id/sources` — Traffic referrer breakdown
+* `GET /v1/sites/:site_id/countries` — Geographic traffic breakdown
+
+### Operational Endpoints
+
+* `GET /health` — Service health and Redis connectivity
+* `GET /metrics` — Prometheus metrics registry

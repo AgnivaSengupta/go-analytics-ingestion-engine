@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/AgnivaSengupta/analytics-engine/internal/metrics"
-	"github.com/AgnivaSengupta/analytics-engine/internal/rollups"
+	"github.com/AgnivaSengupta/analytics-engine/internal/storage"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/robfig/cron/v3"
 )
@@ -26,177 +26,111 @@ func main() {
 	}
 	defer dbPool.Close()
 
+	writer := storage.NewPostgresWriter(dbPool)
 	c := cron.New()
-	_, err = c.AddFunc("*/1 * * * *", func() {
-		processPendingAggregateWork(context.Background(), dbPool)
+
+	// 1. Session Finalizer (every 5 minutes): Materializes session facts for idle sessions
+	_, err = c.AddFunc("*/5 * * * *", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		now := time.Now().UTC()
+		// Finalize trailing 2-hour window
+		from := now.Add(-2 * time.Hour).UnixMicro()
+		to := now.Add(-30 * time.Minute).UnixMicro()
+
+		n, err := writer.FinalizeSessions(ctx, from, to)
+		if err != nil {
+			log.Printf("Session finalizer failed: %v", err)
+		} else if n > 0 {
+			log.Printf("Session finalizer updated %d sessions in window [%s, %s]",
+				n, now.Add(-2*time.Hour).Format(time.RFC3339), now.Add(-30*time.Minute).Format(time.RFC3339))
+		}
 	})
 	if err != nil {
-		log.Fatalf("register cron for aggregate work queue: %v", err)
+		log.Fatalf("register session finalizer cron: %v", err)
 	}
-	registerBuilders(c, dbPool, rollups.AggregateBuilders())
-	registerBuilders(c, dbPool, rollups.ReconciliationBuilders())
-	registerBuilders(c, dbPool, rollups.CleanupBuilders())
+
+	// 2. Compactor / Hourly TTL Pruner (every hour):
+	// In the V2 write path, events synchronously update BOTH agg2_*_hourly and
+	// agg2_*_daily in the ingestion transaction. Because the daily tier is
+	// maintained in real-time with mergeable HLL sketches, the compactor does
+	// not need to roll up hourly rows into daily rows; its sole role is to
+	// prune hourly records older than 48 hours to bound table growth.
+	_, err = c.AddFunc("0 * * * *", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		cutoff := time.Now().UTC().Add(-48 * time.Hour).UnixMicro()
+		tables := []string{
+			"agg2_site_hourly",
+			"agg2_pages_hourly",
+			"agg2_sources_hourly",
+			"agg2_geo_hourly",
+			"agg2_devices_hourly",
+		}
+
+		for _, table := range tables {
+			tag, err := dbPool.Exec(ctx, "DELETE FROM "+table+" WHERE hour < $1", cutoff)
+			if err != nil {
+				log.Printf("Compactor failed for %s: %v", table, err)
+			} else if tag.RowsAffected() > 0 {
+				log.Printf("Compactor pruned %d rows from %s older than 48h", tag.RowsAffected(), table)
+			}
+		}
+	})
+	if err != nil {
+		log.Fatalf("register compactor cron: %v", err)
+	}
+
+	// 3. Reconciler (every 15 minutes): Full reconciliation on trailing 48h
+	_, err = c.AddFunc("*/15 * * * *", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+
+		now := time.Now().UTC()
+		from := now.Add(-48 * time.Hour).UnixMicro()
+		to := now.UnixMicro()
+
+		n, err := writer.FinalizeSessions(ctx, from, to)
+		if err != nil {
+			log.Printf("Reconciler failed: %v", err)
+			metrics.RecordRollupRun(false)
+		} else {
+			metrics.RecordRollupRun(true)
+			if n > 0 {
+				log.Printf("Reconciler verified %d sessions in 48h trailing window", n)
+			}
+		}
+	})
+	if err != nil {
+		log.Fatalf("register reconciler cron: %v", err)
+	}
+
+	// 4. Retention Pruner (daily at 03:00 UTC): Prunes resolved DLQ entries older than 30d
+	_, err = c.AddFunc("0 3 * * *", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+
+		dlqCutoff := time.Now().UTC().Add(-30 * 24 * time.Hour)
+		tag, err := dbPool.Exec(ctx, "DELETE FROM dead_letter_events WHERE status = 'replayed' AND replayed_at < $1", dlqCutoff)
+		if err != nil {
+			log.Printf("Retention pruner failed for dead_letter_events: %v", err)
+		} else if tag.RowsAffected() > 0 {
+			log.Printf("Retention pruner deleted %d resolved dead-letter records >30d", tag.RowsAffected())
+		}
+	})
+	if err != nil {
+		log.Fatalf("register retention pruner cron: %v", err)
+	}
 
 	c.Start()
-	log.Println("Cron Service started with canonical aggregate builders")
+	log.Println("V2 Cron Service started (Session Finalizer, Compactor, Reconciler, Retention Pruner)")
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
-}
 
-func registerBuilders(c *cron.Cron, db *pgxpool.Pool, builders []rollups.Builder) {
-	for _, builder := range builders {
-		builder := builder
-		_, err := c.AddFunc(builder.Schedule, func() {
-			now := nowUTC()
-			from := builder.From(now)
-			to := builder.To(now)
-			log.Printf("running %s from %s to %s", builder.Name, from.Format("2006-01-02T15:04:05Z07:00"), to.Format("2006-01-02T15:04:05Z07:00"))
-			err := rollups.RunBuilder(context.Background(), db, builder, from, to)
-			metrics.RecordRollupRun(err == nil)
-			if err != nil {
-				log.Printf("%s failed: %v", builder.Name, err)
-			}
-		})
-		if err != nil {
-			log.Fatalf("register cron for %s: %v", builder.Name, err)
-		}
-	}
-}
-
-func nowUTC() time.Time {
-	return time.Now().UTC()
-}
-
-type aggregateWorkItem struct {
-	ID         int64
-	SiteID     string
-	EventID    string
-	OccurredAt time.Time
-}
-
-func processPendingAggregateWork(ctx context.Context, db *pgxpool.Pool) {
-	items, err := claimAggregateWork(ctx, db, 250)
-	if err != nil {
-		log.Printf("claim aggregate work: %v", err)
-		return
-	}
-	if len(items) == 0 {
-		return
-	}
-
-	from, to := aggregateWorkWindow(items)
-	log.Printf("processing %d aggregate work items from %s to %s", len(items), from.Format(time.RFC3339), to.Format(time.RFC3339))
-
-	for _, builder := range rollups.AggregateBuilders() {
-		builderFrom, builderTo := rollups.WindowForDirtyRange(builder, from, to)
-		err := rollups.RunBuilder(ctx, db, builder, builderFrom, builderTo)
-		metrics.RecordRollupRun(err == nil)
-		if err != nil {
-			log.Printf("aggregate work builder %s failed: %v", builder.Name, err)
-			if releaseErr := releaseAggregateWork(ctx, db, items, err.Error()); releaseErr != nil {
-				log.Printf("release aggregate work after failure: %v", releaseErr)
-			}
-			return
-		}
-	}
-
-	if err := completeAggregateWork(ctx, db, items); err != nil {
-		log.Printf("complete aggregate work: %v", err)
-	}
-}
-
-func claimAggregateWork(ctx context.Context, db *pgxpool.Pool, limit int) ([]aggregateWorkItem, error) {
-	tx, err := db.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = tx.Rollback(context.Background())
-	}()
-
-	rows, err := tx.Query(ctx, `
-		WITH candidates AS (
-			SELECT id
-			FROM aggregate_work_queue
-			WHERE status IN ('pending', 'failed')
-			ORDER BY occurred_at ASC, enqueued_at ASC
-			LIMIT $1
-			FOR UPDATE SKIP LOCKED
-		)
-		UPDATE aggregate_work_queue awq
-		SET status = 'processing',
-		    claimed_at = NOW(),
-		    attempt_count = attempt_count + 1,
-		    last_error = NULL
-		FROM candidates
-		WHERE awq.id = candidates.id
-		RETURNING awq.id, awq.site_id, awq.event_id, awq.occurred_at
-	`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	items := make([]aggregateWorkItem, 0)
-	for rows.Next() {
-		var item aggregateWorkItem
-		if err := rows.Scan(&item.ID, &item.SiteID, &item.EventID, &item.OccurredAt); err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-
-	return items, nil
-}
-
-func aggregateWorkWindow(items []aggregateWorkItem) (time.Time, time.Time) {
-	minOccurred := items[0].OccurredAt.UTC()
-	maxOccurred := items[0].OccurredAt.UTC()
-	for _, item := range items[1:] {
-		if item.OccurredAt.Before(minOccurred) {
-			minOccurred = item.OccurredAt.UTC()
-		}
-		if item.OccurredAt.After(maxOccurred) {
-			maxOccurred = item.OccurredAt.UTC()
-		}
-	}
-	return minOccurred, maxOccurred.Add(time.Second)
-}
-
-func completeAggregateWork(ctx context.Context, db *pgxpool.Pool, items []aggregateWorkItem) error {
-	return updateAggregateWorkStatus(ctx, db, items, "processed", nil)
-}
-
-func releaseAggregateWork(ctx context.Context, db *pgxpool.Pool, items []aggregateWorkItem, reason string) error {
-	return updateAggregateWorkStatus(ctx, db, items, "failed", &reason)
-}
-
-func updateAggregateWorkStatus(ctx context.Context, db *pgxpool.Pool, items []aggregateWorkItem, status string, reason *string) error {
-	if len(items) == 0 {
-		return nil
-	}
-
-	ids := make([]int64, 0, len(items))
-	for _, item := range items {
-		ids = append(ids, item.ID)
-	}
-
-	_, err := db.Exec(ctx, `
-		UPDATE aggregate_work_queue
-		SET status = $2,
-		    processed_at = CASE WHEN $2 = 'processed' THEN NOW() ELSE processed_at END,
-		    claimed_at = CASE WHEN $2 = 'processed' THEN claimed_at ELSE NULL END,
-		    last_error = $3
-		WHERE id = ANY($1)
-	`, ids, status, reason)
-	return err
+	log.Println("Shutting down cron service...")
+	c.Stop()
 }

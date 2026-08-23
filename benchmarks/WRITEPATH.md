@@ -1,4 +1,8 @@
-# PostgreSQL Write-Path Baseline (Plan 1.13)
+# PostgreSQL Write-Path Baseline (Plan 1.13 / 3.1 — FROZEN)
+
+> **Immutable V1 comparison point.** Every V2 write-path optimization is
+> measured against this table. Do not re-run into this file; append new
+> rounds in separate sections or files.
 
 Measured 2026-08-23 against the full current schema (migrations 000001–000008),
 identical rows, hardware, and durability settings for all three strategies.
@@ -14,6 +18,19 @@ One 500-event worker batch = **2,501 SQL statements** in one transaction
 | Transaction duration (500 events) | ~149 ms |
 | Throughput | ~3,354 events/s |
 | WAL generated | ~1.75 MB per batch (**~3.4 KB per event**) |
+
+## System-level measurements (from E2E-SCALING.md, same round)
+
+| Signal | V1 measured value |
+|---|---|
+| Single-writer events/s ceiling | ~3,354 (write-path) / 2,601 sustained E2E |
+| Multi-worker deadlocks | 5→13 per run at 3–5 workers (row-lock ordering) |
+| Worker transaction latency | 138 ms (1 worker) → 452 ms (5 workers) |
+| Postgres CPU | ~100% of one core at 2.6k events/s |
+| WAL rate at 2.6k events/s | ~8.3 MB/s (~3.2 KB/event, all strategies) |
+| Postgres memory | ~1.1 GiB RSS (default config) |
+| Connection pool usage | 1 acquired conn per worker (single-writer design) |
+| DB errors reaching redelivery | 1 per ~700k events at 4 workers (recovered, zero loss) |
 
 ## Isolated microbenchmarks (A/B/C)
 

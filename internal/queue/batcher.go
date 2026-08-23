@@ -22,7 +22,8 @@ var enqueueMu sync.Mutex
 // (backpressure) when capacity is insufficient. The batcher flushes any
 // remaining events when ctx is canceled.
 func StartBatcher(ctx context.Context, producer Producer) {
-	EventChan = make(chan []byte, BufferLimit)
+	ch := make(chan []byte, BufferLimit)
+	EventChan = ch
 
 	go func() {
 		log.Println("Batcher started..")
@@ -33,7 +34,7 @@ func StartBatcher(ctx context.Context, producer Producer) {
 
 		for {
 			select {
-			case event := <-EventChan:
+			case event := <-ch:
 				batch = append(batch, event)
 
 				if len(batch) >= BatchSize {
@@ -53,7 +54,7 @@ func StartBatcher(ctx context.Context, producer Producer) {
 				// sitting in EventChan here.)
 				for {
 					select {
-					case event := <-EventChan:
+					case event := <-ch:
 						batch = append(batch, event)
 					default:
 						if len(batch) > 0 {
