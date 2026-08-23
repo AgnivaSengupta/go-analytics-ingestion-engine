@@ -1,0 +1,113 @@
+# Benchmark stack: isolated from any local dev services.
+# Runs the same images on alternative host ports so it can coexist with a
+# running dev Postgres (5432) / Redis (6379):
+#   HAProxy/API -> localhost:8081
+#
+# Usage (--env-file is required: with -f, compose looks for .env next to this
+# file, not the repo root, and the API container exits without JWT_SECRET):
+#   docker compose -f benchmarks/docker-compose.bench.yml -p bench --env-file .env up --build -d
+#   eval "$(./benchmarks/seed-benchmark-site.sh)"
+#   k6 run -e BASE_URL=http://localhost:8081 -e API_KEY=$API_KEY -e SITE_ID=$SITE_ID benchmarks/ingest.js
+#   docker compose -f benchmarks/docker-compose.bench.yml -p bench down -v
+
+services:
+  redis:
+    image: redis:alpine
+    networks:
+      - analytics_net
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-analytics}
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-password}
+    volumes:
+      - bench_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-analytics}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - analytics_net
+
+  migrate:
+    build:
+      context: ..
+      target: migrate
+    environment:
+      - DB_DSN=postgres://postgres:password@postgres:5432/analytics?sslmode=disable
+      - MIGRATIONS_DIR=/root/infra/migrations
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - analytics_net
+
+  api:
+    build:
+      context: ..
+      target: api
+    expose:
+      - "8080"
+    environment:
+      - DB_DSN=postgres://postgres:password@postgres:5432/analytics?sslmode=disable
+      - REDIS_DSN=redis://redis:6379
+      - JWT_SECRET=${JWT_SECRET}
+    depends_on:
+      - redis
+    networks:
+      - analytics_net
+
+  api_lb:
+    image: haproxy:2.9-alpine
+    ports:
+      - "8081:8080"
+    volumes:
+      - ../infra/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      - api
+    networks:
+      - analytics_net
+
+  worker:
+    build:
+      context: ..
+      target: worker
+    environment:
+      - REDIS_DSN=redis://redis:6379
+      - DB_DSN=postgres://postgres:password@postgres:5432/analytics?sslmode=disable
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - analytics_net
+
+  cron:
+    build:
+      context: ..
+      target: cron
+    environment:
+      - DB_DSN=postgres://postgres:password@postgres:5432/analytics?sslmode=disable
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    restart: always
+    networks:
+      - analytics_net
+
+networks:
+  analytics_net:
+    driver: bridge
+
+volumes:
+  bench_postgres_data:

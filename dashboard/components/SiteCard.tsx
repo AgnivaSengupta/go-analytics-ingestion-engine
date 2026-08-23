@@ -3,9 +3,9 @@ import React from 'react';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './ui/dropdown-menu';
 // import { ExternalLink, BarChart3 } from 'lucide-react'; // Optional icons
 
-const SiteCard = ({name, url, visitorCount }:{ name: string, url: string, visitorCount: string }) => {
+const SiteCard = ({siteId, name, url, visitorCount, onSiteDelete }:{ siteId: string, name: string, url: string, visitorCount: string, onSiteDelete: (siteId: string) => void }) => {
   return (
-    <div className="group relative w-72 h-40 bg-[#F8FAFB] border border-gray-200 rounded-md p-2 
+    <div className="group relative w-72  bg-[#F8FAFB] border border-gray-200 rounded-md p-2 
                     transition-all duration-300 ease-in-out hover:shadow-lg hover:border-black cursor-pointer">
       
       <div className="flex flex-col h-full justify-between bg-card p-3">
@@ -24,7 +24,13 @@ const SiteCard = ({name, url, visitorCount }:{ name: string, url: string, visito
               </DropdownMenuTrigger>
               
               <DropdownMenuContent className='rounded-sm'>
-                <DropdownMenuItem className='rounded-xs cursor-pointer'>
+                <DropdownMenuItem
+                  className='rounded-xs cursor-pointer'
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onSiteDelete(siteId);
+                  }}
+                >
                   <Trash2/>
                   Delete
                 </DropdownMenuItem>

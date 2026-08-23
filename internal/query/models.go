@@ -62,6 +62,20 @@ type SourcesResult struct {
 	NextCursor *string     `json:"next_cursor"`
 }
 
+type TopCountry struct {
+	Country   string `json:"country"`
+	Pageviews int64  `json:"pageviews"`
+	Visitors  int64  `json:"visitors"`
+	Sessions  int64  `json:"sessions"`
+}
+
+type CountriesResult struct {
+	SiteID     string       `json:"site_id"`
+	Range      TimeRange    `json:"range"`
+	Countries  []TopCountry `json:"countries"`
+	NextCursor *string      `json:"next_cursor"`
+}
+
 type RealtimePage struct {
 	PagePath  string `json:"page_path"`
 	Pageviews int64  `json:"pageviews"`

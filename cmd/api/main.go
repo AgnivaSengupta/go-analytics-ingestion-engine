@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"net/url"
 	"os"
 	"time"
 
@@ -70,13 +69,13 @@ type RefreshRequest struct {
 }
 
 type ProfileRequest struct {
-	AccessToken string	`json:"access_token"`
+	AccessToken string `json:"access_token"`
 }
 
 type ProfileResponse struct {
-	UserName	string	`json:"user_name"`
+	UserName string `json:"user_name"`
 	// ProfilePic	string	`json:"profile_pic"`
-	Authenticated bool	`json:"authenticated"`
+	Authenticated bool `json:"authenticated"`
 }
 
 func main() {
@@ -120,7 +119,7 @@ func newApp(db *pgxpool.Pool, jwtSecret []byte) *fiber.App {
 	app.Use(recover.New())
 	app.Use(cors.New(cors.Config{
 		AllowOrigins: "*",
-		AllowMethods: "GET,POST,OPTIONS",
+		AllowMethods: "GET,POST,PUT,PATCH,DELETE,OPTIONS",
 		AllowHeaders: "Origin, Content-Type, Accept, User-Agent, Authorization",
 	}))
 
@@ -135,7 +134,7 @@ func newApp(db *pgxpool.Pool, jwtSecret []byte) *fiber.App {
 	app.Post("/v1/auth/register", func(c *fiber.Ctx) error { return handleRegister(c, db) })
 	app.Post("/v1/auth/refresh", func(c *fiber.Ctx) error { return handleRefresh(c, db, jwtSecret) })
 	app.Post("/v1/auth/logout", func(c *fiber.Ctx) error { return handleLogout(c, db) })
-	app.Get("/v1/auth/me", auth.QueryAuthMiddleware(jwtSecret), func(c *fiber.Ctx) error {return handleAuthMe(c, db)})
+	app.Get("/v1/auth/me", auth.QueryAuthMiddleware(jwtSecret), func(c *fiber.Ctx) error { return handleAuthMe(c, db) })
 
 	// ingest api
 	ingest := app.Group("/v1/ingest", auth.IngestAuthMiddleware(db))
@@ -148,6 +147,7 @@ func newApp(db *pgxpool.Pool, jwtSecret []byte) *fiber.App {
 	sites.Get("/sites/:site_id/realtime", func(c *fiber.Ctx) error { return handleRealtime(c, db) })
 	sites.Get("/sites/:site_id/pages", func(c *fiber.Ctx) error { return handlePages(c, db) })
 	sites.Get("/sites/:site_id/sources", func(c *fiber.Ctx) error { return handleSources(c, db) })
+	sites.Get("/sites/:site_id/countries", func(c *fiber.Ctx) error { return handleCountries(c, db) })
 
 	// api_key management
 	sites.Post("/create-api-key", func(c *fiber.Ctx) error { return handleCreateApiKey(c, db) })
@@ -157,7 +157,7 @@ func newApp(db *pgxpool.Pool, jwtSecret []byte) *fiber.App {
 	// site management
 	sites.Post("/sites", func(c *fiber.Ctx) error { return handleCreateSite(c, db) })
 	sites.Get("/sites", func(c *fiber.Ctx) error { return handleListSites(c, db) })
-	sites.Delete("/:id", func(c *fiber.Ctx) error { return handleDeleteSite(c, db) })
+	sites.Delete("/sites/:site_id", func(c *fiber.Ctx) error { return handleDeleteSite(c, db) })
 
 	return app
 }
@@ -377,7 +377,7 @@ func handleRegister(c *fiber.Ctx, db *pgxpool.Pool) error {
 	})
 }
 
-func handleAuthMe (c *fiber.Ctx, db *pgxpool.Pool) error {
+func handleAuthMe(c *fiber.Ctx, db *pgxpool.Pool) error {
 	claims, ok := c.Locals("jwt_claims").(*auth.Claims)
 	if !ok || claims.UserID == "" {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
@@ -577,6 +577,21 @@ func handleSources(c *fiber.Ctx, db *pgxpool.Pool) error {
 	limit := c.QueryInt("limit", 100)
 
 	result, err := query.GetSources(c.Context(), db, siteID, from, to, limit)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(result)
+}
+
+func handleCountries(c *fiber.Ctx, db *pgxpool.Pool) error {
+	siteID := c.Params("site_id")
+	from, to, err := parseTimeRange(c)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid time range"})
+	}
+	limit := c.QueryInt("limit", 100)
+
+	result, err := query.GetCountries(c.Context(), db, siteID, from, to, limit)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 	}

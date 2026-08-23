@@ -10,6 +10,7 @@ import { fetchWithAuth } from "@/lib/api";
 type Site = {
   id: string;
   name: string;
+  url: string;
   created_at: string;
   api_key?: string;
 };

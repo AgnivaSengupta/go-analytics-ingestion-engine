@@ -15,6 +15,11 @@ type UserProfile = {
   // profilePic: string | null;
 }
 
+type UserProfileResponse = {
+  user_name?: string;
+  authenticated?: boolean;
+};
+
 type AuthContextValue = AuthState & {
   loading: boolean;
   user: UserProfile;
@@ -55,7 +60,8 @@ export function AuthProvider({ children } : {children: ReactNode}) {
         if (!res.ok) {
           return { name: null};
         }
-        return await res.json();
+        const data = (await res.json()) as UserProfileResponse;
+        return { name: data.user_name ?? null };
       } catch (error) {
         console.error("Failed to fetch user data", error);
         return { name: null };
@@ -96,6 +102,8 @@ export function AuthProvider({ children } : {children: ReactNode}) {
     localStorage.setItem("refresh_token", data.refresh_token);
     
     setAuth({ accessToken: data.access_token, refreshToken: data.refresh_token });
+    const userData = await fetchUserStatus(data.access_token);
+    setUser(userData);
     setLoading(false);
   }
   

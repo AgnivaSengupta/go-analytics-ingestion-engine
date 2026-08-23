@@ -1,38 +1,34 @@
-# --- Binaries & Build Artifacts ---
+# --- Binaries & build artifacts ---
 
 /bin/
+.gocache/
 
 /cmd/api/api
 /cmd/worker/worker
 /cmd/cron/cron
-/cmd/api/api.exe
-/cmd/worker/worker.exe
-/cmd/cron/cron.exe
-
-*_test.go
-*grpc*
 
 *.exe
 *.test
 *.prof
 *.out
 
+# --- Local data, secrets & generated files ---
+
+/data/
+benchmarks/results/
+
+*.docx
+
 .env
 .env.*
 !.env.example
 
+# --- OS / editor ---
+
 .vscode/
+.DS_Store
 
-loadtest*.js
-
-api-spec.md
-architecture.md
-auth_design.md
-
-.gocache/
-benchmarks/
-
-# --- Next.js & Node ---
+# --- Next.js & Node (dashboard) ---
 
 node_modules/
 .pnp
@@ -49,7 +45,6 @@ coverage/
 out/
 build
 
-.DS_Store
 *.pem
 
 npm-debug.log*
