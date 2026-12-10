@@ -57,7 +57,7 @@ export function buildPayload(batchSize, blogCount) {
       referrer: "https://google.com",
       user_agent: `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) ${browser}/120.0`,
       ip_address: "127.0.0.1",
-      schema_version: "v2",
+      schema_version: 1,
       context: {
         geo: { country: country },
         user_agent: { browser: browser, os_name: os, device_type: "desktop" },
@@ -65,7 +65,7 @@ export function buildPayload(batchSize, blogCount) {
     });
   }
 
-  return JSON.stringify(events);
+  return JSON.stringify({ events });
 }
 
 export function buildSummary(data, meta) {

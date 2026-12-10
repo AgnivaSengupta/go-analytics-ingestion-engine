@@ -1,9 +1,11 @@
 import http from "k6/http";
 import { check } from "k6";
+import { Counter } from "k6/metrics";
 import { benchmarkConfig, buildPayload, buildSummary } from "./config.js";
 
 const cfg = benchmarkConfig();
 const scenario = __ENV.SCENARIO || "steady";
+const accepted = new Counter("accepted_events");
 
 export const options = {
   scenarios: {
@@ -12,6 +14,15 @@ export const options = {
       vus: 5,
       duration: "10s",
       gracefulStop: "5s",
+    },
+    // ~10k events/s at the default BATCH_SIZE of 10.
+    target: {
+      executor: "constant-arrival-rate",
+      rate: 1000,
+      timeUnit: "1s",
+      duration: __ENV.DURATION || "60s",
+      preAllocatedVUs: 200,
+      maxVUs: 1000,
     },
     steady: {
       executor: "constant-arrival-rate",
@@ -77,21 +88,19 @@ export default function () {
     },
   });
 
+  if (res.status === 202) accepted.add(res.json("accepted_events"));
   check(res, {
     "status is 202 or 503": (r) => r.status === 202 || r.status === 503,
   });
 }
 
 export function handleSummary(data) {
-  const slug = `${cfg.benchmarkName}-${scenario}`;
   const summary = buildSummary(data, {
     base_url: cfg.baseUrl,
     scenario: scenario,
     batch_size: cfg.batchSize,
   });
 
-  return {
-    [`benchmarks/results/${slug}.json`]: summary,
-    stdout: summary,
-  };
+  const acceptedTotal = data.metrics.accepted_events ? data.metrics.accepted_events.values.count : 0;
+  return { stdout: `${summary}\naccepted_events: ${acceptedTotal}\n` };
 }
