@@ -1,58 +1,21 @@
-# Stage 1: Build
-FROM golang:1.25-alpine AS builder
-WORKDIR /app
+# DuckDB's Go driver needs cgo and glibc, so build on Debian, not Alpine.
+FROM golang:1.26-bookworm AS build
+WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
-COPY infra/migrations ./infra/migrations
 COPY sdk ./sdk
+RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/analytics ./cmd/analytics
 
-# Build API
-RUN go build -o /bin/api ./cmd/api
-# Build Worker
-RUN go build -o /bin/worker ./cmd/worker
-# Build cron service
-RUN go build -o /bin/cron  ./cmd/cron
-# Build migration runner
-RUN go build -o /bin/migrate ./cmd/migrate
-# Build aggregate backfill runner
-RUN go build -o /bin/backfill ./cmd/backfill
-
-# Stage 2: Final API Image
-FROM alpine:latest AS api
-WORKDIR /root/
-RUN apk --no-cache add ca-certificates
-COPY --from=builder /bin/api .
-COPY --from=builder /app/sdk ./sdk
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 analytics && mkdir /data && chown analytics /data
+COPY --from=build /out/analytics /usr/local/bin/analytics
+USER analytics
+ENV DATA_DIR=/data
+VOLUME /data
 EXPOSE 8080
-CMD ["./api"]
-
-# Stage 3: Final Worker Image
-FROM alpine:latest AS worker
-WORKDIR /root/
-RUN apk --no-cache add ca-certificates
-COPY --from=builder /bin/worker .
-CMD ["./worker"]
-
-# Final migration image
-FROM alpine:latest AS migrate
-WORKDIR /root/
-RUN apk --no-cache add ca-certificates
-COPY --from=builder /bin/migrate .
-COPY --from=builder /app/infra/migrations ./infra/migrations
-CMD ["./migrate"]
-
-# Final CRON image
-FROM alpine:latest AS cron
-WORKDIR /root/
-RUN apk --no-cache add ca-certificates
-COPY --from=builder /bin/cron .
-CMD ["./cron"]
-
-# Final aggregate backfill image
-FROM alpine:latest AS backfill
-WORKDIR /root/
-RUN apk --no-cache add ca-certificates
-COPY --from=builder /bin/backfill .
-CMD ["./backfill"]
+ENTRYPOINT ["analytics"]
+CMD ["serve"]

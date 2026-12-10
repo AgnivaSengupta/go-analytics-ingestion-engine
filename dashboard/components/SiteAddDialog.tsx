@@ -5,7 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
-import { fetchWithAuth } from "@/lib/api";
+import { analyticsOrigin, fetchWithAuth } from "@/lib/api";
 
 type Site = {
   id: string;
@@ -32,7 +32,11 @@ export default function AddSiteDialog({ open, onOpenChange, onSiteCreated }: Add
   const [siteName, setSiteName] = useState("");
   const [siteUrl, setSiteUrl] = useState("");
 
-  const codeSnippet = `<script src="https://cdn.your-engine.com/tracker.js" data-site-id="${trackingId}" data-api-key="${apiKey}" defer></script>`;
+  const origin = analyticsOrigin();
+  const codeSnippet = `<script src="${origin}/tracker.js"></script>
+<script>
+  new AnalyticsEngine({ siteId: "${trackingId}", apiKey: "${apiKey}", endpoint: "${origin}/v1/ingest" }).trackPageView();
+</script>`;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

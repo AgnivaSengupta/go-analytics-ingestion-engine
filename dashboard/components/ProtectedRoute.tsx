@@ -5,14 +5,14 @@ import { useRouter } from "next/navigation";
 import { ReactNode, useEffect } from "react";
 
 export function ProtectedRoute({ children }: { children: ReactNode }) {
-  const { accessToken, loading } = useAuth();
+  const { authenticated, loading } = useAuth();
   const router = useRouter();
   
   useEffect(() => {
-    if (!loading && !accessToken) {
+    if (!loading && !authenticated) {
       router.replace("/");
     }
-  }, [loading, accessToken, router]);
+  }, [loading, authenticated, router]);
   
   if (loading) {
     return (
@@ -20,7 +20,7 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
     );
   }
   
-  if (!accessToken) {
+  if (!authenticated) {
     return null;
   }
   

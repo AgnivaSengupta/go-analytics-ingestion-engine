@@ -1,116 +1,28 @@
 services:
-  redis:
-    image: redis:alpine
-    ports:
-      - "6379:6379"
-    networks:
-      - analytics_net
-
-  postgres:
-    image: postgres:16-alpine
-    ports:
-      - "5432:5432"
+  analytics:
+    build: .
+    env_file:
+      - path: .env
+        required: false
     environment:
-      - POSTGRES_DB=${POSTGRES_DB:-analytics}
-      - POSTGRES_USER=${POSTGRES_USER:-postgres}
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-password}
+      # The dashboard proxies requests, so trust the forwarded client IP.
+      PROXY_HEADER: X-Forwarded-For
     volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-analytics}"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-    networks:
-      - analytics_net
-
-  migrate:
-    build:
-      context: .
-      target: migrate
-    environment:
-      - DB_DSN=${DB_DSN:-postgres://postgres:password@postgres:5432/analytics?sslmode=disable}
-      - MIGRATIONS_DIR=/root/infra/migrations
-    depends_on:
-      postgres:
-        condition: service_healthy
-    restart: "no"
-    networks:
-      - analytics_net
-
-  api:
-    build:
-      context: .
-      target: api
-    expose:
-      - "8080"
-    environment:
-      - DB_DSN=${DB_DSN:-postgres://postgres:password@postgres:5432/analytics?sslmode=disable}
-      - REDIS_DSN=redis://redis:6379
-      - JWT_SECRET=${JWT_SECRET}
-    depends_on:
-      - redis
-    networks:
-      - analytics_net
-
-  api_lb:
-    image: haproxy:2.9-alpine
+      - analytics_data:/data
+      # Optional: mount a GeoLite2 database for country stats.
+      # - ./GeoLite2-Country.mmdb:/geoip.mmdb:ro   (and set GEOIP_DB_PATH=/geoip.mmdb)
     ports:
       - "8080:8080"
-    volumes:
-      - ./infra/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
-    depends_on:
-      - api
-    networks:
-      - analytics_net
-
-  worker:
-    build:
-      context: .
-      target: worker # <--- NOTE THIS (Uses the same code, different binary)
-    # deploy:
-    #   mode: replicated
-    #   replicas: 5 # <--- Run 5 instances
-    environment:
-      - REDIS_DSN=redis://redis:6379
-      - DB_DSN=${DB_DSN:-postgres://postgres:password@postgres:5432/analytics?sslmode=disable}
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      redis:
-        condition: service_started
-      postgres:
-        condition: service_healthy
-    dns:
-      - 8.8.8.8
-      - 1.1.1.1
+    stop_grace_period: 30s # time to flush buffered events on shutdown
     restart: unless-stopped
-    networks:
-      - analytics_net
 
-  cron:
-    build:
-      context: .
-      target: cron
-    environment:
-      - DB_DSN=${DB_DSN:-postgres://postgres:password@postgres:5432/analytics?sslmode=disable}
+  dashboard:
+    build: ./dashboard
+    ports:
+      - "3000:3000"
     depends_on:
-      migrate:
-        condition: service_completed_successfully
-      worker:
-        condition: service_started
-      postgres:
-        condition: service_healthy
-    dns:
-      - 8.8.8.8
-      - 1.1.1.1
-    restart: always
-    networks:
-      - analytics_net
-
-networks:
-  analytics_net:
-    driver: bridge
+      - analytics
+    restart: unless-stopped
 
 volumes:
-  postgres_data:
+  analytics_data:

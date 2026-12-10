@@ -6,10 +6,9 @@
 !.env.example
 
 dashboard
-benchmarks
 
 *.md
-loadtest*.js
+tests
 docker-compose.yml
 
 node_modules
