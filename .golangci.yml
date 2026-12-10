@@ -1,0 +1,9 @@
+version: "2"
+linters:
+  exclusions:
+    paths:
+      - dashboard
+    rules:
+      # Cleanup-path Close/Rollback errors are not actionable.
+      - linters: [errcheck]
+        source: '(Close|Rollback)\(\)'
