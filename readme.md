@@ -162,6 +162,7 @@ sequenceDiagram
 
 - **Validation happens at the edge.** Invalid events are reported back per index in `errors` and don't block the rest of the batch. Only valid rows reach the buffer.
 - **Enrichment runs once, at ingest.** Source, medium, campaign, referrer host, OS, browser, device and country are stored as columns, so queries never parse strings again.
+- **Sessions are defined by the tracker.** A session is shared across the visitor's tabs and ends after 30 minutes without events. Visitor and session IDs live in `localStorage`, with an in-memory fallback when storage is blocked. The tracker works on plain-http sites too.
 - **Same-site referrers count as direct.** Internal navigation doesn't show up as a "referral" from your own domain. UTM parameters override the referrer.
 
 ### Ring buffer
