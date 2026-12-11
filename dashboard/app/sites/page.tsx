@@ -45,7 +45,7 @@ export default function Sites() {
   const handleSiteCreated = (site: Site) => {
     setSites((current) => [site, ...current]);
     setError(null);
-    setAddOpen(false);
+    // Keep the dialog open: it switches to the install guide.
   };
 
   const confirmDelete = async () => {

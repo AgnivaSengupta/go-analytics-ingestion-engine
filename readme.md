@@ -52,17 +52,22 @@ docker compose up -d --build
 ```
 
 1. Open http://localhost:3000 and register.
-2. Add a site. The dialog shows its ingest key and a snippet.
-3. Paste the snippet into your pages:
+2. Add a site. The dialog switches to a short install guide with ready-to-paste code for **HTML**, **React** (React Router) and **Next.js** (App Router). The site ID and key are already filled in, and custom events are covered too.
+3. Paste the code into your site and open it. The guide shows *Receiving data* as soon as the first event arrives.
+
+![Install guide](docs/images/install-guide.png)
+
+The plain HTML version:
 
 ```html
 <script src="http://localhost:3000/tracker.js"></script>
 <script>
-  new AnalyticsEngine({ siteId: "â€¦", apiKey: "â€¦", endpoint: "http://localhost:3000/v1/ingest" }).trackPageView();
+  window.analytics = new AnalyticsEngine({ siteId: "…", apiKey: "…", endpoint: "http://localhost:3000/v1/ingest" });
+  analytics.trackPageView();
 </script>
 ```
 
-Visits appear in the dashboard within about a second.
+Single-page apps must call `trackPageView()` on every route change; the React and Next.js guides do this. Custom events: `analytics.track("signup", "custom", { plan: "pro" })`.
 
 To run without Docker, start the binary and the dashboard separately (needs Go 1.26 with cgo, see [Development](#development)):
 
