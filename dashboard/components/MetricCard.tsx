@@ -4,10 +4,11 @@ import React from "react";
 
 interface MetricCardProps {
   title: string;
-  value: number | undefined;
-  trend: number;
-  trendDirection: "up" | "down";
-  trendText: string;
+  value: React.ReactNode;
+  // % change vs the previous period; omitted when there is nothing to compare.
+  trend?: number;
+  // For metrics like bounce rate, where going down is good.
+  lowerIsBetter?: boolean;
   icon: React.ReactNode;
 }
 
@@ -15,11 +16,11 @@ export function MetricCard({
   title,
   value,
   trend,
-  trendDirection,
-  trendText,
+  lowerIsBetter = false,
   icon,
 }: MetricCardProps) {
-  const isUp = trendDirection === "up";
+  const isUp = (trend ?? 0) >= 0;
+  const isGood = isUp !== lowerIsBetter;
 
   return (
     <div className="bg-[#F8FAFB] rounded-md border border-gray-200 p-1.5 flex flex-col gap-5 shadow-sm">
@@ -43,9 +44,10 @@ export function MetricCard({
       </div>
 
 
+      {trend !== undefined && (
       <div className="flex items-center justify-between mt-auto px-2 pb-1">
         <div
-          className={`flex items-center gap-1.5 text-[15px] font-medium ${isUp ? "text-green-600" : "text-red-600"
+          className={`flex items-center gap-1.5 text-[15px] font-medium ${isGood ? "text-green-600" : "text-red-600"
             }`}
         >
           {isUp ? (
@@ -61,10 +63,11 @@ export function MetricCard({
               <path d="M12 16V8" />
             </svg>
           )}
-          <span>{trend}%</span>
+          <span>{Math.abs(trend).toFixed(1)}%</span>
         </div>
-        <span className="text-gray-400 text-[15px] font-medium">{trendText}</span>
+        <span className="text-gray-400 text-[15px] font-medium">vs previous period</span>
       </div>
+      )}
     </div>
   );
 }

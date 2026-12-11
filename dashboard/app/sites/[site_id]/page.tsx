@@ -112,6 +112,31 @@ function getDateRange(daysBack: number): {
   };
 }
 
+// % change from prev to cur, or undefined when there is no previous data.
+function change(cur?: number, prev?: number): number | undefined {
+  if (cur === undefined || !prev) return undefined;
+  return ((cur - prev) / prev) * 100;
+}
+
+function formatDuration(seconds: number): string {
+  const s = Math.round(seconds);
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
+function TrendChip({ value }: { value?: number }) {
+  if (value === undefined) return null;
+  const up = value >= 0;
+  return (
+    <div
+      className={`flex items-center gap-1 text-[13px] font-semibold px-1.5 py-0.5 rounded-md border ${
+        up ? "text-green-600 bg-green-50 border-green-100" : "text-red-600 bg-red-50 border-red-100"
+      }`}
+    >
+      {up ? "\u2191" : "\u2193"} {Math.abs(value).toFixed(1)}%
+    </div>
+  );
+}
+
 export default function SiteOverviewPage() {
   const params = useParams();
   const siteId = params.site_id as string;
@@ -123,6 +148,7 @@ export default function SiteOverviewPage() {
   const { from, to, interval } = getDateRange(selectedDays);
 
   const [overview, setOverview] = useState<OverviewType | null>(null);
+  const [previous, setPrevious] = useState<OverviewTotals | null>(null);
   const [pages, setPages] = useState<TopPageType[]>([]);
   const [sources, setSources] = useState<TopSourcesType[]>([]);
   const [countries, setCountries] = useState<TopCountryType[]>([]);
@@ -135,7 +161,9 @@ export default function SiteOverviewPage() {
         setLoading(true);
         setError(null);
 
-        const [overviewRes, pagesRes, sourcesRes, countriesRes] = await Promise.all([
+        // Same-length window just before this one, for the trend badges.
+        const prevFrom = new Date(2 * Date.parse(from) - Date.parse(to)).toISOString();
+        const [overviewRes, pagesRes, sourcesRes, countriesRes, prevRes] = await Promise.all([
           fetchWithAuth(
             `/v1/sites/${siteId}/overview?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&interval=${interval}`,
           ),
@@ -151,6 +179,10 @@ export default function SiteOverviewPage() {
           fetchWithAuth(
             `/v1/sites/${siteId}/countries?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&limit=100`,
           ),
+
+          fetchWithAuth(
+            `/v1/sites/${siteId}/overview?from=${encodeURIComponent(prevFrom)}&to=${encodeURIComponent(from)}`,
+          ),
         ]);
 
         if (!overviewRes.ok || !pagesRes.ok || !sourcesRes.ok || !countriesRes.ok) {
@@ -163,7 +195,7 @@ export default function SiteOverviewPage() {
         const countriesData = (await countriesRes.json()) as CountriesResType;
 
         setOverview(overviewData);
-        console.log("overview: ", overview);
+        setPrevious(prevRes.ok ? ((await prevRes.json()) as OverviewType).totals : null);
         setPages(pagesData.pages ?? []);
         setSources(sourcesData.sources ?? []);
         setCountries(countriesData.countries ?? []);
@@ -181,7 +213,8 @@ export default function SiteOverviewPage() {
     }
   }, [siteId, selectedDays]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  console.log("overview: ", overview);
+  const totals = overview?.totals;
+  const trend = (key: keyof OverviewTotals) => change(totals?.[key], previous?.[key]);
 
   return (
     <DashboardLayout>
@@ -201,10 +234,8 @@ export default function SiteOverviewPage() {
           <div className="grid grid-cols-1 md:grid-cols-5 gap-6 mb-6">
             <MetricCard
               title="Visitors"
-              value={overview?.totals.visitors}
-              trend={5.2}
-              trendDirection="up"
-              trendText="From last month"
+              value={totals?.visitors}
+              trend={trend("visitors")}
               icon={
                 <svg
                   width="16"
@@ -225,10 +256,8 @@ export default function SiteOverviewPage() {
             />
             <MetricCard
               title="Page Views"
-              value={overview?.totals.pageviews}
-              trend={2.4}
-              trendDirection="down"
-              trendText="From last month"
+              value={totals?.pageviews}
+              trend={trend("pageviews")}
               icon={
                 <svg
                   width="16"
@@ -249,10 +278,9 @@ export default function SiteOverviewPage() {
             />
             <MetricCard
               title="Bounce Rate"
-              value={overview?.totals.bounce_rate}
-              trend={3.6}
-              trendDirection="up"
-              trendText="From last month"
+              value={totals && `${Math.round(totals.bounce_rate * 100)}%`}
+              trend={trend("bounce_rate")}
+              lowerIsBetter
               icon={
                 <svg
                   width="16"
@@ -273,10 +301,8 @@ export default function SiteOverviewPage() {
   
             <MetricCard
               title="Sessions"
-              value={overview?.totals.sessions}
-              trend={3.6}
-              trendDirection="up"
-              trendText="From last month"
+              value={totals?.sessions}
+              trend={trend("sessions")}
               icon={
                 <svg
                   width="16"
@@ -297,10 +323,8 @@ export default function SiteOverviewPage() {
   
             <MetricCard
               title="Avg Session Time"
-              value={overview?.totals.avg_time_seconds}
-              trend={3.6}
-              trendDirection="up"
-              trendText="From last month"
+              value={totals && formatDuration(totals.avg_time_seconds)}
+              trend={trend("avg_time_seconds")}
               icon={
                 <svg
                   width="16"
@@ -367,22 +391,7 @@ export default function SiteOverviewPage() {
                       <span className="text-3xl font-semibold font-serif text-gray-900 tracking-wide">
                         {overview?.totals.pageviews}
                       </span>
-                      <div className="flex items-center gap-1 text-[13px] font-semibold text-green-600 bg-green-50 px-1.5 py-0.5 rounded-md border border-green-100">
-                        <svg
-                          width="12"
-                          height="12"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        >
-                          <path d="m5 12 7-7 7 7" />
-                          <path d="M12 19V5" />
-                        </svg>
-                        2.1%
-                      </div>
+                      <TrendChip value={trend("pageviews")} />
                     </div>
                   </div>
                   <div>
@@ -393,22 +402,7 @@ export default function SiteOverviewPage() {
                       <span className="text-3xl font-semibold font-serif text-gray-900 tracking-wide">
                         {overview?.totals.visitors}
                       </span>
-                      <div className="flex items-center gap-1 text-[13px] font-semibold text-red-600 bg-red-50 px-1.5 py-0.5 rounded-md border border-red-100">
-                        <svg
-                          width="12"
-                          height="12"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        >
-                          <path d="m19 12-7 7-7-7" />
-                          <path d="M12 5v14" />
-                        </svg>
-                        2.4%
-                      </div>
+                      <TrendChip value={trend("visitors")} />
                     </div>
                   </div>
   
