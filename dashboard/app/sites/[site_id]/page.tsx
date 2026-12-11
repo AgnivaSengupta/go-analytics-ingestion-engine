@@ -8,6 +8,7 @@ import { TopChannels } from "@/components/TopChannels";
 import { useParams } from "next/navigation";
 import { fetchWithAuth } from "@/lib/api";
 import TopCountries from "@/components/TopCountries";
+import { change, TrendChip } from "@/components/Trend";
 
 type OverviewTotals = {
   pageviews: number;
@@ -112,29 +113,9 @@ function getDateRange(daysBack: number): {
   };
 }
 
-// % change from prev to cur, or undefined when there is no previous data.
-function change(cur?: number, prev?: number): number | undefined {
-  if (cur === undefined || !prev) return undefined;
-  return ((cur - prev) / prev) * 100;
-}
-
 function formatDuration(seconds: number): string {
   const s = Math.round(seconds);
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
-}
-
-function TrendChip({ value }: { value?: number }) {
-  if (value === undefined) return null;
-  const up = value >= 0;
-  return (
-    <div
-      className={`flex items-center gap-1 text-[13px] font-semibold px-1.5 py-0.5 rounded-md border ${
-        up ? "text-green-600 bg-green-50 border-green-100" : "text-red-600 bg-red-50 border-red-100"
-      }`}
-    >
-      {up ? "\u2191" : "\u2193"} {Math.abs(value).toFixed(1)}%
-    </div>
-  );
 }
 
 export default function SiteOverviewPage() {
