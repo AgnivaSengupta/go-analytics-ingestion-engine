@@ -416,7 +416,7 @@ export default function SiteOverviewPage() {
                 Top Pages
               </h3>
   
-              <div className="bg-card rounded-md p-1">
+              <div className="bg-card rounded-md p-1 max-h-[420px] overflow-y-auto">
                 <div className="flex flex-col gap-1">
                   {pages.length === 0 ? (
                     <p className="p-4 text-sm text-zinc-500">
