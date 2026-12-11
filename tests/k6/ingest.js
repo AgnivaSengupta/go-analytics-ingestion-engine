@@ -15,14 +15,14 @@ export const options = {
       duration: "10s",
       gracefulStop: "5s",
     },
-    // ~10k events/s at the default BATCH_SIZE of 10.
+    // RATE requests/s; events/s = RATE * BATCH_SIZE (default 1000 * 10 = 10k).
     target: {
       executor: "constant-arrival-rate",
-      rate: 1000,
+      rate: Number(__ENV.RATE || 1000),
       timeUnit: "1s",
       duration: __ENV.DURATION || "60s",
       preAllocatedVUs: 200,
-      maxVUs: 1000,
+      maxVUs: 5000,
     },
     steady: {
       executor: "constant-arrival-rate",
