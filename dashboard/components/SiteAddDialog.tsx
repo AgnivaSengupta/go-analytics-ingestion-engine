@@ -5,7 +5,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
-import { fetchWithAuth } from "@/lib/api";
+import { analyticsOrigin, fetchWithAuth } from "@/lib/api";
+import { InstallGuide } from "./InstallGuide";
 
 type Site = {
   id: string;
@@ -24,7 +25,6 @@ type AddSiteDialogProps = {
 export default function AddSiteDialog({ open, onOpenChange, onSiteCreated }: AddSiteDialogProps) {
   const [isSubmitted, setSubmitted] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [isCopied, setIsCopied] = useState(false);
   const [trackingId, setTrackingId] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -32,7 +32,7 @@ export default function AddSiteDialog({ open, onOpenChange, onSiteCreated }: Add
   const [siteName, setSiteName] = useState("");
   const [siteUrl, setSiteUrl] = useState("");
 
-  const codeSnippet = `<script src="https://cdn.your-engine.com/tracker.js" data-site-id="${trackingId}" data-api-key="${apiKey}" defer></script>`;
+  const origin = analyticsOrigin();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -70,12 +70,6 @@ export default function AddSiteDialog({ open, onOpenChange, onSiteCreated }: Add
     }
   };
 
-  const copyToClipboard = async () => {
-    await navigator.clipboard.writeText(codeSnippet);
-    setIsCopied(true);
-    setTimeout(() => setIsCopied(false), 2000);
-  }
-
   const handleClose = (isOpen: boolean) => {
     onOpenChange(isOpen);
     if (!isOpen) {
@@ -86,14 +80,15 @@ export default function AddSiteDialog({ open, onOpenChange, onSiteCreated }: Add
         setTrackingId("");
         setApiKey("");
         setError(null);
-        setIsCopied(false);
       }, 300);
     }
   };
 
   return (
     <Dialog open={open} onOpenChange={handleClose}>
-      <DialogContent className="sm:max-w-[450px] rounded-md">
+      <DialogContent
+        className={`rounded-md max-h-[90vh] overflow-y-auto ${isSubmitted ? "sm:max-w-[640px]" : "sm:max-w-[450px]"}`}
+      >
         {!isSubmitted ? (
           <form onSubmit={handleSubmit}>
             <DialogHeader>
@@ -140,43 +135,19 @@ export default function AddSiteDialog({ open, onOpenChange, onSiteCreated }: Add
         ) : (
           <>
             <DialogHeader>
-              <div className="flex items-center gap-2 text-green-600 mb-1">
-                {/*<Check size={20} />*/}
-                <span className="font-semibold text-sm tracking-wide uppercase">Site Created</span>
-              </div>
-              <DialogTitle className="text-2xl font-serif">Install your tracker</DialogTitle>
+              <span className="text-xs font-semibold uppercase tracking-wide text-green-600">Site created</span>
+              <DialogTitle className="font-serif text-2xl">Install the tracker on {siteName.trim()}</DialogTitle>
               <DialogDescription className="text-sm">
-                Paste this snippet into the <code>&lt;head&gt;</code> of your website.
+                Pick how your site is built and follow the steps. It takes about a minute.
               </DialogDescription>
             </DialogHeader>
 
             <div className="py-4">
-              {/* Code Snippet Container */}
-              <div className="relative group rounded-md bg-zinc-950 p-4 font-mono text-sm text-zinc-50 border border-zinc-800">
-                <div className="flex items-center justify-between mb-2 text-zinc-400 border-b border-zinc-800 pb-2">
-                  <div className="flex items-center gap-2 text-xs">
-                    {/*<TerminalSquare size={14} />*/}
-                    <span>HTML</span>
-                  </div>
-                  {/* Copy Button */}
-                  <button
-                    onClick={copyToClipboard}
-                    className="flex items-center gap-1.5 hover:text-white transition-colors p-1"
-                    title="Copy to clipboard"
-                  >
-                    {/*{isCopied ? <Check size={14} className="text-green-400" /> : <Copy size={14} />}*/}
-                    <span className="text-xs">{isCopied ? "Copied!" : "Copy"}</span>
-                  </button>
-                </div>
-                
-                <pre className="overflow-x-auto whitespace-pre-wrap word-break-all text-xs leading-relaxed text-zinc-300">
-                  <code>{codeSnippet}</code>
-                </pre>
-              </div>
+              <InstallGuide siteId={trackingId} apiKey={apiKey} origin={origin} />
             </div>
 
             <DialogFooter>
-              <Button size='lg' onClick={() => handleClose(false)} className="w-full sm:w-auto cursor-pointer text-sm px-4">
+              <Button size="lg" onClick={() => handleClose(false)} className="w-full sm:w-auto cursor-pointer text-sm px-4">
                 Done
               </Button>
             </DialogFooter>

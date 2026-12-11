@@ -1,7 +1,5 @@
-// Package enrich holds the worker's compute-phase enrichment: User-Agent
-// parsing, source/medium derivation, and GeoIP lookup. It is pure and
-// transport-free so benchmarks (cmd/benchq) and future embedded-mode
-// writers share exactly the pipeline production runs.
+// Package enrich derives stored fields from a raw event: traffic source,
+// UTM tags, browser/OS/device and country. It is pure and transport-free.
 package enrich
 
 import (
@@ -9,77 +7,81 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/AgnivaSengupta/analytics-engine/internal/analytics"
 	"github.com/mssola/user_agent"
 	"github.com/oschwald/geoip2-golang"
 )
 
-// Event fills the derived Context fields of event in place.
-func Event(event analytics.Event, geoDB *geoip2.Reader) (analytics.Event, error) {
-	if event.Context == nil {
-		event.Context = map[string]any{}
-	}
-
-	ua := user_agent.New(event.UserAgent)
-	osName := ua.OSInfo().Name
-	if osName == "" {
-		osName = "Unknown"
-	}
-
-	deviceType := "desktop"
-	if ua.Mobile() {
-		deviceType = "mobile"
-	}
-
-	source, medium := Source(event.Referrer)
-	campaign := UTM(event.PageURL, "utm_campaign")
-	if utmSource := UTM(event.PageURL, "utm_source"); utmSource != "" {
-		source = utmSource
-	}
-	if utmMedium := UTM(event.PageURL, "utm_medium"); utmMedium != "" {
-		medium = utmMedium
-	}
-
-	event.Context["os_name"] = osName
-	event.Context["device_type"] = deviceType
-	event.Context["geo_country"] = GeoCountry(event.IPAddress, geoDB)
-	event.Context["source"] = source
-	event.Context["medium"] = medium
-	event.Context["campaign"] = campaign
-	event.Context["referrer_host"] = Host(event.Referrer)
-
-	return event, nil
+type Fields struct {
+	Source, Medium, Campaign string
+	RefHost                  string
+	OS, Browser, Device      string
+	Country                  string
+	Bot                      bool
 }
 
-// Source derives (source, medium) from a referrer URL: UTM overrides
-// happen in Event; here the referrer rules apply.
-func Source(referrer string) (string, string) {
-	host := Host(referrer)
-	if host == "" {
+// Derive computes every enriched field for one event. The IP is only used
+// for the country lookup and is never stored.
+func Derive(pageURL, referrer, userAgent, ip string, geoDB *geoip2.Reader) Fields {
+	ua := user_agent.New(userAgent)
+	f := Fields{
+		RefHost: Host(referrer),
+		OS:      ua.OSInfo().Name,
+		Device:  "desktop",
+		Country: GeoCountry(ip, geoDB),
+		Bot:     ua.Bot(),
+	}
+	f.Browser, _ = ua.Browser()
+	if f.OS == "" {
+		f.OS = "Unknown"
+	}
+	if f.Browser == "" {
+		f.Browser = "Unknown"
+	}
+	if ua.Mobile() {
+		f.Device = "mobile"
+	}
+
+	// Navigation inside the same site is not a traffic source.
+	if f.RefHost != "" && f.RefHost == Host(pageURL) {
+		f.RefHost = ""
+	}
+	f.Source, f.Medium = Source(f.RefHost)
+	q := query(pageURL)
+	f.Campaign = strings.TrimSpace(q.Get("utm_campaign"))
+	if v := strings.TrimSpace(q.Get("utm_source")); v != "" {
+		f.Source = v
+	}
+	if v := strings.TrimSpace(q.Get("utm_medium")); v != "" {
+		f.Medium = v
+	}
+	return f
+}
+
+// Source derives (source, medium) from a referrer host.
+func Source(host string) (string, string) {
+	switch {
+	case host == "":
 		return "direct", "none"
-	}
-	if strings.Contains(host, "google.") {
+	case strings.Contains(host, "google."):
 		return "google", "organic"
-	}
-	if strings.Contains(host, "bing.") {
+	case strings.Contains(host, "bing."):
 		return "bing", "organic"
-	}
-	if strings.Contains(host, "twitter.") || strings.Contains(host, "x.com") {
+	case strings.Contains(host, "duckduckgo."):
+		return "duckduckgo", "organic"
+	case strings.Contains(host, "twitter.") || host == "x.com" || host == "t.co":
 		return "twitter", "social"
-	}
-	if strings.Contains(host, "linkedin.") {
+	case strings.Contains(host, "linkedin."):
 		return "linkedin", "social"
 	}
 	return host, "referral"
 }
 
-// UTM extracts a query parameter from pageURL.
-func UTM(pageURL, key string) string {
+func query(pageURL string) url.Values {
 	u, err := url.Parse(pageURL)
 	if err != nil {
-		return ""
+		return url.Values{}
 	}
-	return strings.TrimSpace(u.Query().Get(key))
+	return u.Query()
 }
 
 // Host extracts the hostname of an absolute URL, or "".
@@ -91,20 +93,19 @@ func Host(value string) string {
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(u.Hostname())
+	return strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
 }
 
 // GeoCountry resolves an IP to a country name; loopback is "Local",
-// unresolved/absent is "Unknown". The IP itself is never persisted.
-func GeoCountry(ipAddress string, geoDB *geoip2.Reader) string {
-	parsed := IP(ipAddress)
-	if parsed == nil {
+// unresolved/absent is "Unknown".
+func GeoCountry(ip string, geoDB *geoip2.Reader) string {
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	switch {
+	case parsed == nil:
 		return "Unknown"
-	}
-	if parsed.IsLoopback() {
+	case parsed.IsLoopback():
 		return "Local"
-	}
-	if geoDB == nil {
+	case geoDB == nil:
 		return "Unknown"
 	}
 	record, err := geoDB.Country(parsed)
@@ -115,12 +116,4 @@ func GeoCountry(ipAddress string, geoDB *geoip2.Reader) string {
 		return name
 	}
 	return "Unknown"
-}
-
-// IP parses a dotted/quad or v6 address, or nil.
-func IP(value string) net.IP {
-	if strings.TrimSpace(value) == "" {
-		return nil
-	}
-	return net.ParseIP(strings.TrimSpace(value))
 }

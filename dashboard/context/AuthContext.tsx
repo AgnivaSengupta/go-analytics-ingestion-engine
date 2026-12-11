@@ -3,143 +3,78 @@
 import { useRouter } from "next/navigation";
 import { createContext, ReactNode, useContext, useEffect, useState } from "react";
 
-const API = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8080";
-
-type AuthState = {
-  accessToken: string | null;
-  refreshToken: string | null;
-};
+// Auth is an httpOnly session cookie set by the API. The browser sends it
+// automatically because /v1/* is proxied through this origin (next.config.ts).
 
 type UserProfile = {
   name: string | null;
-  // profilePic: string | null;
-}
-
-type UserProfileResponse = {
-  user_name?: string;
-  authenticated?: boolean;
 };
 
-type AuthContextValue = AuthState & {
+type AuthContextValue = {
   loading: boolean;
+  authenticated: boolean;
   user: UserProfile;
   login: (email: string, password: string) => Promise<void>;
   register: (name: string, email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
 };
 
-function getInitialAuthState(): AuthState {
-  if (typeof window === "undefined") {
-    return { accessToken: null, refreshToken: null };
-  }
-
-  return {
-    accessToken: localStorage.getItem("access_token"),
-    refreshToken: localStorage.getItem("refresh_token"),
-  };
-}
-
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-export function AuthProvider({ children } : {children: ReactNode}) {
-  const [auth, setAuth] = useState<AuthState>({ accessToken: null, refreshToken: null });
+async function errorMessage(res: Response, fallback: string) {
+  const body = (await res.json().catch(() => null)) as { error?: string } | null;
+  return body?.error ?? fallback;
+}
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<UserProfile>({ name: null });
   const [loading, setLoading] = useState(true);
   const router = useRouter();
-  const [user, setUser] = useState<UserProfile>({ name: null});
 
-  
-  const fetchUserStatus = async (token: string): Promise<UserProfile> => {
-      try {
-        const res = await fetch(`${API}/v1/auth/me`, { 
-          method: "GET",
-          headers: {
-            "Authorization": `Bearer ${token}`
-          }
-        });
-        
-        if (!res.ok) {
-          return { name: null};
-        }
-        const data = (await res.json()) as UserProfileResponse;
-        return { name: data.user_name ?? null };
-      } catch (error) {
-        console.error("Failed to fetch user data", error);
-        return { name: null };
-      }
-    };
-  
   useEffect(() => {
-    // setAuth(getInitialAuthState());
-    // setLoading(false);
-    
-    async function initializeAuth() {
-      const initialState = getInitialAuthState();
-      setAuth(initialState);
-      
-      if (initialState.accessToken) {
-        const userData = await fetchUserStatus(initialState.accessToken);
-        setUser(userData);
-      }
-      
-      setLoading(false);
-    }
-    
-    initializeAuth();
+    fetch("/v1/auth/me")
+      .then(async (res) => {
+        if (res.ok) {
+          const data = (await res.json()) as { user_name?: string };
+          setUser({ name: data.user_name ?? null });
+        }
+      })
+      .catch((error) => console.error("Failed to load session", error))
+      .finally(() => setLoading(false));
   }, []);
-  
-  async function login(email: string, password: string) {
-    const res = await fetch(`${API}/v1/auth/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password }),
-    });
-    if (!res.ok) {
-      throw new Error("Login Failed");
-    }
-    
-    const data = await res.json();
-    localStorage.setItem("access_token", data.access_token);
-    localStorage.setItem("refresh_token", data.refresh_token);
-    
-    setAuth({ accessToken: data.access_token, refreshToken: data.refresh_token });
-    const userData = await fetchUserStatus(data.access_token);
-    setUser(userData);
-    setLoading(false);
-  }
-  
-  async function register(name: string, email: string, password: string) {
-    const res = await fetch(`${API}/v1/auth/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, email, password }),
-    });
-    
-    if (!res.ok) {
-      throw new Error("Register Failed");
-    }
-    
-    await login(email, password);
-  }
-  
-  async function logout() {
-    if (auth.refreshToken) {
-      await fetch(`${API}/v1/auth/logout`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: auth.refreshToken }),
-      });
-    }
 
-    localStorage.removeItem("access_token");
-    localStorage.removeItem("refresh_token");
-    setAuth({ accessToken: null, refreshToken: null });
-    setUser({ name: null});
+  async function authenticate(path: string, body: object, fallback: string) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw new Error(await errorMessage(res, fallback));
+    }
+    const data = (await res.json()) as { user_name?: string };
+    setUser({ name: data.user_name ?? null });
     setLoading(false);
+  }
+
+  async function login(email: string, password: string) {
+    await authenticate("/v1/auth/login", { email, password }, "Login failed");
+  }
+
+  async function register(name: string, email: string, password: string) {
+    await authenticate("/v1/auth/register", { name, email, password }, "Registration failed");
+  }
+
+  async function logout() {
+    await fetch("/v1/auth/logout", { method: "POST" }).catch(() => undefined);
+    setUser({ name: null });
     router.push("/");
   }
-  
+
   return (
-    <AuthContext.Provider value={{ ...auth, loading, login, register, logout, user }}>
+    <AuthContext.Provider
+      value={{ loading, authenticated: user.name !== null, user, login, register, logout }}
+    >
       {children}
     </AuthContext.Provider>
   );
@@ -150,6 +85,5 @@ export function useAuth() {
   if (!context) {
     throw new Error("useAuth must be used within an AuthProvider");
   }
-
   return context;
 }

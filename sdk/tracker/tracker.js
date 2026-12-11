@@ -1,4 +1,35 @@
 (function (global) {
+  const SESSION_IDLE_MS = 30 * 60 * 1000;
+
+  // crypto.randomUUID only exists on HTTPS and localhost; getRandomValues
+  // works everywhere, including plain-http sites.
+  function newId() {
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    return "id_" + Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  }
+
+  // localStorage throws when storage is blocked; fall back to memory so
+  // tracking still works for the current page.
+  function safeStorage() {
+    const mem = {};
+    return {
+      get(k) {
+        try {
+          return localStorage.getItem(k);
+        } catch (e) {
+          return mem[k] || null;
+        }
+      },
+      set(k, v) {
+        try {
+          localStorage.setItem(k, v);
+        } catch (e) {
+          mem[k] = v;
+        }
+      },
+    };
+  }
+
   class AnalyticsEngine {
     constructor(config) {
       this.siteId = config.siteId;
@@ -9,28 +40,34 @@
       this.flushInterval = config.flushInterval || 5000;
       this.maxQueueLength = config.maxQueueLength || 10;
 
-      this.visitorId = this._getOrSetIdentity("ae_visitor_id", localStorage);
-      this.sessionId = this._getOrSetIdentity("ae_session_id", sessionStorage);
+      this.store = safeStorage();
+      this.visitorId = this.store.get("ae_visitor_id") || newId();
+      this.store.set("ae_visitor_id", this.visitorId);
 
       this._startBatcher();
       this._registerUnloadHandler();
     }
 
-    _getOrSetIdentity(key, storage) {
-      let id = storage.getItem(key);
-      if (!id) {
-        id = "id_" + crypto.randomUUID().replace(/-/g, "");
-        storage.setItem(key, id);
-      }
-      return id;
+    // One session per visitor across all tabs; a new one starts after 30
+    // minutes without events, like most analytics tools.
+    _session() {
+      const now = Date.now();
+      let s = null;
+      try {
+        s = JSON.parse(this.store.get("ae_session") || "null");
+      } catch (e) {}
+      if (!s || now - s.last > SESSION_IDLE_MS) s = { id: newId() };
+      s.last = now;
+      this.store.set("ae_session", JSON.stringify(s));
+      return s.id;
     }
 
     track(eventName, eventType, properties = {}) {
       const event = {
-        event_id: "evt_" + crypto.randomUUID().replace(/-/g, ""),
+        event_id: "evt_" + newId().slice(3),
         site_id: this.siteId,
         visitor_id: this.visitorId,
-        session_id: this.sessionId,
+        session_id: this._session(),
         event_name: eventName,
         event_type: eventType,
         occurred_at: new Date().toISOString(),
@@ -48,7 +85,7 @@
     }
 
     trackPageView(properties = {}) {
-      this.track("page_view", "page", properties);
+      this.track("page_view", "page", { title: document.title, ...properties });
     }
 
     _startBatcher() {

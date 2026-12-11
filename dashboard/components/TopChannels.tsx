@@ -227,8 +227,11 @@ export function TopChannels({ sources }: TopChannelsProps) {
       <h3 className="text-2xl font-serif text-gray-900 mb-2 px-1">Channels</h3>
 
       {/* Channels List */}
-      <div className="bg-card rounded-md p-1">
+      <div className="bg-card rounded-md p-1 max-h-[420px] overflow-y-auto">
         <div className="flex flex-col gap-1">
+          {sources.length === 0 ? (
+            <p className="p-4 text-sm text-zinc-500">No channel data for this range.</p>
+          ) : null}
           {sources.map((source) => {
             const channelInfo = getChannelData(source.source);
 

@@ -1,233 +1,503 @@
 # Analytics Engine
 
-High-throughput, real-time analytics ingestion and aggregation engine built with Go, Redis Streams, and PostgreSQL 16.
+Self-hosted web analytics: **one Go binary, two embedded database files, no external services.**
 
-Designed for high write efficiency with **dual-grain write-time aggregation, HyperLogLog distinct visitor sketches, zero-loss crash recovery, and transaction advisory locking**.
+Events are stored in **DuckDB**, a columnar database, and account data is stored in **SQLite**. The included Next.js dashboard is called **Flux**. You don't need to run Redis, Postgres, a queue or a cron container. On a single machine it takes about 20k events/s when each request carries one event, and about 40k events/s when requests are batched (see [Performance](#performance)).
 
----
+![Site overview](docs/images/overview.png)
 
-## System Architecture
+<details>
+<summary>More screenshots</summary>
 
-### 1. Write Path (Ingestion & Processing)
+**Full site overview:** metric cards with change vs the previous period, traffic chart, channels, top pages, countries
+![Full overview](docs/images/overview-full.png)
 
-```mermaid
-flowchart TD
-    subgraph Ingestion ["Ingestion Layer (HTTP / Edge)"]
-        Client["HTTP Clients / Trackers"] -->|POST /v1/ingest| HAProxy["HAProxy Load Balancer (:8080)"]
-        HAProxy --> API1["API Node 1 (Fiber)"]
-        HAProxy --> API2["API Node 2 (Fiber)"]
-        API1 --> Batcher1["In-Memory Batcher (100ms / 500 evts)"]
-        API2 --> Batcher2["In-Memory Batcher (100ms / 500 evts)"]
-    end
+**Sites**
+![Sites](docs/images/sites.png)
 
-    subgraph Transport ["Durable Transport Layer"]
-        Batcher1 -->|XADD| Stream["Redis Streams (analytics_stream)"]
-        Batcher2 -->|XADD| Stream
-        Watchdog["Watchdog (XAUTOCLAIM)"] -.->|Reclaim abandoned entries| Stream
-    end
+**Ingest keys per site**
+![API keys](docs/images/api-keys.png)
 
-    subgraph Processing ["Worker Pool (WRITER=v2)"]
-        Stream -->|XREADGROUP| W1["Worker 1"]
-        Stream -->|XREADGROUP| W2["Worker 2"]
-        Stream -->|XREADGROUP| WN["Worker N"]
-        
-        W1 --> Stage["1. COPY to staging_events"]
-        Stage --> Gate["2. Idempotent Gate Dedup (site_id, event_id)"]
-        Gate --> Reducer["3. In-Memory Delta & HLL Reduction (Hour & Day)"]
-        Reducer --> Tx["4. Atomic Transaction + Advisory Lock"]
-    end
+**Landing page**
+![Landing](docs/images/landing.png)
 
-    subgraph Storage ["PostgreSQL 16 Storage Engine"]
-        Tx --> FactTable[("events_v2 (Raw Facts)")]
-        Tx --> SessionsTable[("sessions_v2 (Sessions)")]
-        Tx --> HourlyAgg[("agg2_*_hourly (48h TTL)")]
-        Tx --> DailyAgg[("agg2_*_daily (Permanent)")]
-        Tx --> DLQ[("dead_letter_events (Failed)")]
-        Tx -->|COMMIT| PostCommit["5. XACK to Redis Stream"]
-    end
+The screenshots use seeded demo data. Countries come from GeoIP in a real deployment (see `GEOIP_DB_PATH`).
+</details>
 
-    subgraph Maintenance ["Background Scheduler (cmd/cron)"]
-        CronFinalize["Session Finalizer (every 5m)"] --> SessionsTable
-        CronCompact["Hourly TTL Pruner (every 1h)"] --> HourlyAgg
-        CronReconcile["Trailing Reconciler (every 15m)"] --> FactTable
-        CronReconcile -.-> DailyAgg
-    end
+## Contents
+- [Quick start](#quick-start)
+- [Architecture](#architecture)
+  - [Components](#components)
+  - [Write path](#write-path)
+  - [Ring buffer](#ring-buffer)
+  - [Flusher](#flusher)
+  - [Read path and metric definitions](#read-path-and-metric-definitions)
+  - [Data model](#data-model)
+  - [Auth and multi-tenancy](#auth-and-multi-tenancy)
+  - [Shutdown, durability and failure modes](#shutdown-durability-and-failure-modes)
+  - [Design decisions](#design-decisions)
+- [Performance](#performance)
+- [Benchmarking](#benchmarking)
+- [Configuration](#configuration)
+- [Operations](#operations)
+- [API](#api)
+- [Development](#development)
+- [Project layout](#project-layout)
 
-    classDef primary fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-    classDef storage fill:#059669,stroke:#047857,stroke-width:2px,color:#fff;
-    classDef queue fill:#d97706,stroke:#b45309,stroke-width:2px,color:#fff;
-    classDef bg fill:#475569,stroke:#334155,stroke-width:1px,color:#fff;
+## Quick start
 
-    class Client,HAProxy,API1,API2 primary;
-    class Stream,Watchdog queue;
-    class FactTable,SessionsTable,HourlyAgg,DailyAgg,DLQ storage;
-    class CronFinalize,CronCompact,CronReconcile bg;
+```sh
+cp .env.example .env    # optional
+docker compose up -d --build
 ```
 
-### 2. Read Path (Query & Analytics)
+1. Open http://localhost:3000 and register.
+2. Add a site. The dialog switches to a short install guide with ready-to-paste code for **HTML**, **React** (React Router) and **Next.js** (App Router). The site ID and key are already filled in, and custom events are covered too.
+3. Paste the code into your site and open it. The guide shows *Receiving data* as soon as the first event arrives.
 
-```mermaid
-flowchart TD
-    subgraph QueryEngine ["Query API & Dashboard"]
-        Dashboard["Web Dashboard / API Clients"] -->|GET /v1/sites/:site_id/*| QueryAPI["Query Engine (:8080)"]
-    end
+![Install guide](docs/images/install-guide.png)
 
-    subgraph Storage ["PostgreSQL 16 Storage Engine"]
-        FactTable[("events_v2 (Realtime Window)")]
-        DailyAgg[("agg2_*_daily (Historical Data)")]
-    end
-    
-    subgraph Aggregation ["In-Memory Resolution"]
-        QueryAPI -->|Index Scan 0.19ms| FactTable
-        QueryAPI -->|Pre-aggregated Daily| DailyAgg
-        FactTable -.-> MergeHLL["In-Go HLL Sketch Union Merge"]
-        DailyAgg -.-> MergeHLL
-        MergeHLL --> Response["JSON Analytics Response"]
-    end
+The plain HTML version:
 
-    classDef primary fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-    classDef storage fill:#059669,stroke:#047857,stroke-width:2px,color:#fff;
-    classDef bg fill:#475569,stroke:#334155,stroke-width:1px,color:#fff;
-
-    class Dashboard,QueryAPI primary;
-    class FactTable,DailyAgg storage;
-    class MergeHLL bg;
+```html
+<script src="http://localhost:3000/tracker.js"></script>
+<script>
+  window.analytics = new AnalyticsEngine({ siteId: "�", apiKey: "�", endpoint: "http://localhost:3000/v1/ingest" });
+  analytics.trackPageView();
+</script>
 ```
 
----
+Single-page apps must call `trackPageView()` on every route change; the React and Next.js guides do this. Custom events: `analytics.track("signup", "custom", { plan: "pro" })`.
 
-## Core Technical Invariants
+To run without Docker, start the binary and the dashboard separately (needs Go 1.26 with cgo, see [Development](#development)):
 
-1. **Write-Time Dual-Grain Ingestion**:
-   Every admitted batch updates both `agg2_*_hourly` (48-hour trailing) and `agg2_*_daily` (permanent history) inside the ingestion transaction. The daily tier is continuously up to date in real time.
-2. **HyperLogLog Distinct Counts**:
-   Unique visitors across arbitrary multi-day date ranges are computed with mathematical precision using 14-bit HyperLogLog sketches ($m=16,384$, standard error $\approx 0.81\%$). Sketches are stored in PostgreSQL and merged via union in Go during read queries.
-3. **Idempotency & Zero Loss**:
-   Events are deduplicated on `(site_id, event_id)` at the storage gate. Workers acknowledge Redis Stream messages (`XACK`) **only after** the database transaction commits. If a worker crashes mid-batch, `XAUTOCLAIM` redelivers the unacknowledged entry to a peer worker with zero duplicates or data loss.
-4. **75% Lower Write Amplification**:
-   Pre-reducing deltas in memory and replacing row-by-row queries with `COPY` staging reduced transaction overhead from 2,501 queries per batch to a single batch write, lowering WAL generation from **~3.3 KB to ~0.82 KB per event**.
+```sh
+go run ./cmd/analytics serve -data ./data
+cd dashboard && npm ci --legacy-peer-deps && npm run dev
+```
 
----
+## Architecture
 
-## Services
+### Components
 
-| Binary | Description |
+```mermaid
+flowchart LR
+    subgraph Browser
+        T["tracker.js<br/>queues events, sends every 5s"]
+        D["Flux dashboard<br/>(Next.js)"]
+    end
+
+    subgraph Dashboard container
+        N["Next.js server<br/>rewrites /v1/* and /tracker.js"]
+    end
+
+    subgraph Engine["analytics binary (one process)"]
+        H["HTTP server (Fiber)"]
+        I["Ingest handler<br/>validate + enrich"]
+        KC["Key cache<br/>60s TTL"]
+        R[("Ring buffer<br/>65,536 slots, preallocated")]
+        F["Flusher<br/>only DuckDB writer"]
+        Q["Stats queries"]
+        A["Auth + ownership"]
+    end
+
+    subgraph Data["DATA_DIR volume"]
+        E[("events.duckdb<br/>raw events")]
+        M[("meta.sqlite<br/>users, sessions, sites, keys")]
+    end
+
+    T -- "POST /v1/ingest<br/>Bearer site key" --> N
+    T -. "or directly to :8080" .-> H
+    D -- "cookie" --> N --> H
+    H --> I --> R --> F -- "Appender, 1 tx per batch" --> E
+    I --> KC --> M
+    H --> A --> M
+    A --> Q --> E
+```
+
+Everything runs in one process. The ingest and read paths share no locks except a brief mutex inside the ring buffer. DuckDB's MVCC lets dashboard queries run while the flusher writes.
+
+| Package | Role |
 |---|---|
-| `api` | High-throughput HTTP ingestion and query service. Micro-batches incoming payloads to Redis Streams and serves dashboard queries. |
-| `worker` | Stream consumer pool. Validates, enriches, deduplicates, and aggregates events directly to PostgreSQL 16. |
-| `cron` | Background maintenance daemon. Manages session finalization (5m), hourly TTL cleanup (1h), trailing reconciliation (15m), and retention pruning. |
-| `migrate` | Database migration runner applying versioned SQL schemas from `infra/migrations/`. |
-| `importv1` | High-speed historical data migration CLI migrating legacy V1 JSONB events into typed V2 storage. |
+| `cmd/analytics` | Entry point. `serve` wires everything together; `backup` copies both databases |
+| `internal/httpapi` | Routes, cookie sessions, site-ownership middleware, range and limit parsing |
+| `internal/ingest` | Ingest handler, `Ring[T]`, key cache, flusher (batching, retries, retention, shutdown drain) |
+| `internal/events` | DuckDB schema, the transactional writer, every stats query |
+| `internal/meta` | SQLite store for users, login sessions, sites and ingest keys |
+| `internal/enrich` | User agent → OS/browser/device/bot, referrer and UTM → source/medium/campaign, IP → country |
+| `internal/analytics` | Event payload type, normalization and validation |
+| `sdk/tracker` | `tracker.js`, embedded into the binary |
 
----
+### Write path
 
-## Project Structure
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as tracker.js
+    participant H as Ingest handler
+    participant K as Key cache / SQLite
+    participant R as Ring buffer
+    participant F as Flusher
+    participant E as DuckDB
 
-```text
-cmd/
-  api/          - Ingestion and Query HTTP server (Fiber)
-  worker/       - Redis Streams consumer worker pool
-  cron/         - Background maintenance scheduler
-  migrate/      - SQL migration executor
-  importv1/     - Historical V1-to-V2 data migration tool
+    B->>H: POST /v1/ingest {events:[1..500]}<br/>Authorization: Bearer key
+    H->>K: site for key (cached 60s, misses too)
+    alt unknown or revoked key
+        H-->>B: 401
+    end
+    H->>H: per event: normalize, validate, site check (403 on mismatch),<br/>enrich UA/referrer/UTM/GeoIP, drop bots, cap future ts at now+5m
+    H->>R: PushBatch(rows), all or nothing
+    alt not enough free slots
+        H-->>B: 503 Retry-After: 1 (nothing stored, tracker retries)
+    else accepted
+        H-->>B: 202 {accepted_events, rejected_events, errors}
+    end
+    Note over R,F: wake when ≥10k rows are buffered, or every 1s
+    F->>R: Drain(up to 10k) into a reused slice
+    F->>E: BEGIN, Appender.AppendRow × n, COMMIT
+    alt write fails
+        F->>E: ROLLBACK, retry same batch (100ms → 5s backoff)
+    end
+```
 
+- **Validation happens at the edge.** Invalid events are reported back per index in `errors` and don't block the rest of the batch. Only valid rows reach the buffer.
+- **Enrichment runs once, at ingest.** Source, medium, campaign, referrer host, OS, browser, device and country are stored as columns, so queries never parse strings again.
+- **Sessions are defined by the tracker.** A session is shared across the visitor's tabs and ends after 30 minutes without events. Visitor and session IDs live in `localStorage`, with an in-memory fallback when storage is blocked. The tracker works on plain-http sites too.
+- **Same-site referrers count as direct.** Internal navigation doesn't show up as a "referral" from your own domain. UTM parameters override the referrer.
+
+### Ring buffer
+
+`internal/ingest/ring.go` is a generic `Ring[T]`: a slice allocated once at startup and never grown.
+
+```mermaid
+flowchart LR
+    subgraph ring["slots[cap]   cap = 2^k, index = counter & (cap-1)"]
+        direction LR
+        s0["…"] --- s1["tail →<br/>oldest"] --- s2["row"] --- s3["row"] --- s4["head →<br/>next free"] --- s5["free"] --- s6["…"]
+    end
+    P["Producers<br/>(HTTP handlers)"] -- "PushBatch: all or nothing" --> s4
+    s1 -- "Drain(dst, max)" --> C["Flusher<br/>(single consumer)"]
+```
+
+- Capacity is `BUFFER_SIZE` (default 65,536), rounded up to a power of two so the slot index is `i & mask` rather than `%`.
+- `head` and `tail` are ever-increasing counters, so `head - tail` is the fill level and wraparound needs no special cases.
+- `PushBatch` succeeds only if the whole batch fits. A request is never half-accepted, so a client retrying after a 503 can't create duplicates.
+- `Drain` copies into the flusher's reusable slice and zeroes the drained slots, so old strings can be garbage-collected. The DuckDB write happens outside the lock.
+- A non-blocking, one-slot `Ready` channel wakes the flusher when the buffer reaches 10k rows, so it doesn't wait for the 1s tick under load.
+- Push costs about 29 ns per row with 0 allocations (`go test -bench . ./internal/ingest`).
+
+The buffer turns many small concurrent HTTP requests into a few large sequential writes, which is what DuckDB is fast at. Its fixed size gives explicit backpressure (503) instead of growing memory without limit.
+
+### Flusher
+
+`internal/ingest/flusher.go` is a single goroutine and the **only** DuckDB writer.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Waiting
+    Waiting --> Writing: 1s tick
+    Waiting --> Writing: Ready (≥10k buffered)
+    Waiting --> Pruning: hourly, if RETENTION_DAYS > 0
+    Pruning --> Waiting: DELETE WHERE ts < now - retention
+    Writing --> Writing: batch failed: ROLLBACK, back off 100ms→5s, retry
+    Writing --> Waiting: committed and ring empty
+    Writing --> Writing: committed, more buffered
+    Waiting --> Draining: context cancelled (SIGTERM)
+    Draining --> [*]: ring empty (3 attempts per batch, then log LOST)
+```
+
+- **Each batch is one transaction.** A failure rolls back completely, so a retry stores the batch exactly once. Events need no unique index for dedup, which would slow inserts a lot.
+- **One writer** means no write-write conflicts and no lock ordering to get wrong.
+- **Retention** runs in the same goroutine, so it never races the writer.
+
+### Read path and metric definitions
+
+```mermaid
+sequenceDiagram
+    participant D as Dashboard
+    participant H as HTTP server
+    participant M as SQLite
+    participant E as DuckDB
+    D->>H: GET /v1/sites/:id/overview?from&to (cookie)
+    H->>M: session token hash → user
+    H->>M: does user own site :id (not deleted)?
+    alt not owner
+        H-->>D: 404 (existence not revealed)
+    end
+    H->>E: SQL over raw events in [from, to)
+    E-->>H: rows (MVCC snapshot, never blocked by the writer)
+    H-->>D: JSON
+```
+
+Every number is computed from raw events at query time. There are no rollup tables to drift, double-count or need repair. Sessions are always evaluated over the whole requested range, so the results don't depend on how events were split across batches.
+
+| Metric | Definition |
+|---|---|
+| Pageviews | `count(*)` of `name = 'pageview'` |
+| Visitors | `count(DISTINCT visitor)` |
+| Sessions | `count(DISTINCT session)` |
+| Bounce rate | share of sessions with ≤ 1 pageview |
+| Avg session time | mean of `max(ts) − min(ts)` per session |
+| Source / medium / campaign | taken from the session's **first** event (`arg_min(source, ts)`), so internal navigation never steals attribution |
+| Time on page | gap to the next pageview in the same session (`lead(ts)`) |
+| Entry page | first pageview of each session |
+| Realtime | distinct visitors and pageviews in the last 5 minutes |
+| Trend badges | same metric over the previous window of equal length |
+
+The `events` table is append-only and usually ingested in time order, so DuckDB's per-row-group min/max (zone maps) on `ts` let range queries skip old data.
+
+### Data model
+
+```mermaid
+erDiagram
+    users ||--o{ login_sessions : has
+    users ||--o{ sites : owns
+    sites ||--o{ ingest_keys : has
+    sites ||..o{ events : "site_id (other database)"
+
+    users {
+        text id PK
+        text name
+        text email UK
+        text password_hash "bcrypt"
+    }
+    login_sessions {
+        text token_hash PK "sha256 of cookie value"
+        text user_id FK
+        timestamp expires_at
+    }
+    sites {
+        text id PK
+        text user_id FK
+        text name
+        text url
+        timestamp deleted_at "soft delete"
+    }
+    ingest_keys {
+        text id PK
+        text site_id FK
+        text key_hash UK "sha256, raw key shown once"
+        timestamp revoked_at
+    }
+    events {
+        varchar site_id
+        varchar event_id
+        timestamp ts
+        varchar name "pageview or custom"
+        varchar host
+        varchar path
+        varchar title
+        varchar ref_host
+        varchar source
+        varchar medium
+        varchar campaign
+        varchar country
+        varchar os
+        varchar browser
+        varchar device
+        varchar visitor
+        varchar session
+        varchar props "JSON"
+    }
+```
+
+- `meta.sqlite` holds the first four tables. It runs in WAL mode with foreign keys on and uses one connection, since the data is small and writes are rare.
+- `events.duckdb` holds `events`, a columnar table that is append-only apart from retention deletes.
+- Secrets are stored only as hashes: login tokens and ingest keys are SHA-256, passwords are bcrypt. A copy of the database can't be used to log in or send data.
+
+### Auth and multi-tenancy
+
+```mermaid
+sequenceDiagram
+    participant U as Browser
+    participant N as Next.js (same origin)
+    participant H as Engine
+    participant M as SQLite
+    U->>N: POST /v1/auth/login {email, password}
+    N->>H: proxied
+    H->>M: user by email, bcrypt compare (dummy hash if no user: constant time)
+    H->>M: insert sha256(token), expires in 30 days
+    H-->>U: Set-Cookie ae_session=token, HttpOnly, SameSite=Lax, Secure if enabled
+    U->>N: GET /v1/sites/... (cookie sent automatically)
+    N->>H: proxied
+    H->>M: token hash → user, user owns site?
+```
+
+- **The dashboard never sees a token.** The cookie is `HttpOnly`, so page scripts (including an XSS payload) can't read it.
+- **The API is first-party.** Next.js rewrites `/v1/*` to the engine, so the cookie needs no CORS or third-party cookie setup. Only `/v1/ingest` allows `*` CORS, because trackers run on other sites.
+- **Ownership is checked against the database on every request.** Sites appear immediately after creation and disappear immediately after deletion. Other users' sites return 404, not 403.
+- **Ingest keys are per site.** Deleting a site revokes its keys; the key cache picks that up within 60s.
+
+### Shutdown, durability and failure modes
+
+```mermaid
+sequenceDiagram
+    participant OS
+    participant S as serve()
+    participant H as HTTP server
+    participant F as Flusher
+    participant E as DuckDB
+    OS->>S: SIGTERM / SIGINT
+    S->>H: ShutdownWithTimeout(10s): stop accepting, finish in-flight
+    S->>F: cancel context
+    F->>E: drain ring, write remaining batches
+    F-->>S: done
+    S->>E: CHECKPOINT, close
+```
+
+| Event | Outcome |
+|---|---|
+| `docker compose stop` / SIGTERM | No loss. Every 202-accepted event is written before exit (tested: 2,000 sent, stop, restart, 2,000 stored) |
+| DuckDB write error (disk full, I/O) | Batch rolled back and retried with backoff. Meanwhile the ring fills and ingest returns 503, so clients keep their events and retry |
+| Burst larger than the buffer | 503 with `Retry-After: 1`. The tracker requeues |
+| `kill -9`, power loss | Up to about 1s of buffered, not-yet-written events lost. Committed data is safe (DuckDB WAL) |
+| Second process on the same `DATA_DIR` | Refuses to start (DuckDB file lock) |
+
+### Design decisions
+
+| Decision | Why | Cost |
+|---|---|---|
+| DuckDB for events | Columnar scans over raw events are fast enough to skip rollups entirely, which removes a whole class of correctness bugs | One writer process per file; cgo build |
+| SQLite for metadata | Small, transactional, many tiny writes, which DuckDB is bad at | Two files to back up |
+| Single process | No queue, no workers, no coordination; easy to run and reason about | Scale up, not out |
+| Fixed ring buffer | Predictable memory, zero-allocation push, explicit backpressure | ≤1s of loss on hard crash; a disk spill file would remove it |
+| Query-time aggregation | Exact numbers, new metrics are just SQL, nothing to backfill | Reads cost more as ranges grow; a `sessions` table maintained by the flusher is the next step if needed |
+| Server-side sessions in a cookie | Instant revocation, no stale claims, nothing for JS to steal | One indexed SQLite lookup per request |
+
+## Performance
+
+Measured with k6 against the Docker image (Windows 11, Docker Desktop, 16 vCPU / 7.6 GB shared by k6 *and* the engine). Each step ran 30–60s. Every run ended with the stored row count **exactly equal** to the number of events accepted with 202.
+
+**One event per request** (closest to real tracker traffic):
+
+| Target req/s | Achieved | Errors | p99 latency |
+|---|---|---|---|
+| 5,000 | 5,001 | 0 | 3 ms |
+| 10,000 | 9,960 | 0 | 8 ms |
+| 20,000 | 19,384 | 0 | 24 ms |
+| 30,000 | 22,997 | 0 | 67 ms (CPU-bound, shared with k6) |
+
+**10 events per request:**
+
+| Target events/s | Accepted events/s | 503 rate | p99 latency |
+|---|---|---|---|
+| 10k | 10k | 0 | 4 ms |
+| 20k | 20k | 0 | 5 ms |
+| 40k | 38k | 5% | 10 ms (writer-bound) |
+| 80k | 52k | 6% | 227 ms |
+
+**Reads under write load:** 10 concurrent dashboards querying a 30-day overview while ingesting 10k events/s over about 1M rows gave p95 158 ms and p99 186 ms, with 0 failures. Engine memory was about 480 MB.
+
+In short, on this machine the engine takes about **20k events/s** sent one per request (limited by HTTP/JSON CPU) and about **40k events/s** in batches (limited by the single DuckDB writer). A dedicated Linux host with the load generator on another machine should do better. Read latency at 100M+ rows hasn't been measured yet.
+
+## Benchmarking
+
+The scripts are in `tests/k6`. Run them inside the compose network so Docker's port forwarding isn't part of the measurement:
+
+```sh
+# events/s = RATE × BATCH_SIZE
+docker run --rm --network <project>_default -v $PWD/tests/k6:/k6 -w /k6 \
+  -e BASE_URL=http://analytics:8080 -e SITE_ID=<id> -e API_KEY=<key> \
+  -e SCENARIO=target -e RATE=10000 -e BATCH_SIZE=1 -e DURATION=10m \
+  grafana/k6 run ingest.js
+```
+
+`read-under-write.js` also needs `SESSION`, the `ae_session` cookie value.
+
+To get numbers you can trust:
+1. **Use a fixed arrival rate** (the `target` scenario), not a fixed number of virtual users. With a fixed user count, a slow server slows the load generator too, which hides latency.
+2. **Put the load generator on a different machine** or pin them to separate CPUs. Otherwise you are partly measuring k6.
+3. **Count a request as successful only if its event is stored.** 202 means "buffered". After a run, compare `accepted_events` from k6 with the site's stored pageviews. They must be equal.
+4. **Treat 503 as the throughput limit, not as noise.** Real capacity is the highest rate that holds for minutes with zero 503s.
+5. **Use realistic batch sizes.** The tracker sends one visitor's queue every 5s, usually 1–3 events. Batches of 10 flatter the numbers.
+6. **Run long:** 10 minutes or more catches checkpoint pauses and memory creep. The 65k-event buffer can hide a slow writer for a few seconds.
+7. **Measure reads against a large table** (tens of millions of rows) while ingest is running. Read cost grows with the rows in the date range.
+8. **Kill tests:** SIGTERM mid-run must lose nothing, and `kill -9` should lose at most about 1s.
+
+## Configuration
+
+Settings are read from flags first, then environment variables, then a `-config` file of `KEY=VALUE` lines, then defaults.
+
+| Variable | Flag | Default | |
+|---|---|---|---|
+| `DATA_DIR` | `-data` | `data` | Directory for `events.duckdb` and `meta.sqlite` |
+| `LISTEN_ADDR` | `-listen` | `:8080` | |
+| `GEOIP_DB_PATH` | `-geoip` | | MaxMind GeoLite2 Country/City `.mmdb`. Without it, countries show as Unknown |
+| `RETENTION_DAYS` | | `0` (keep forever) | Events older than this are deleted hourly |
+| `BUFFER_SIZE` | | `65536` | Ring buffer slots, rounded up to a power of two |
+| `SECURE_COOKIES` | | `false` | Set to `true` when served over HTTPS |
+| `PROXY_HEADER` | | | e.g. `X-Forwarded-For`. Set it **only** behind a trusted proxy, otherwise clients can spoof their IP and country |
+| `ANALYTICS_API_URL` | | `http://localhost:8080` | Dashboard, at build time: where Next.js proxies `/v1/*` |
+| `NEXT_PUBLIC_ANALYTICS_URL` | | dashboard origin | Dashboard, at build time: origin used in the tracking snippet |
+
+## Operations
+
+**Backup.** DuckDB allows one process per file, so stop the server first:
+
+```sh
+docker compose stop analytics
+docker compose run --rm analytics backup /data/backup-$(date +%F)
+docker compose start analytics
+```
+
+This writes `meta.sqlite` (via `VACUUM INTO`) and `events/` (DuckDB `EXPORT DATABASE`: Parquet plus `schema.sql`/`load.sql`). To restore, put `meta.sqlite` back and run `IMPORT DATABASE 'events'` in DuckDB.
+
+**Upgrades.** Schemas use `CREATE … IF NOT EXISTS` and are applied on startup.
+
+**Sizing.** Memory is about the ring buffer (`BUFFER_SIZE` × row size) plus DuckDB's cache, roughly 0.5 GB under load in the tests above. Disk use is the columnar events file. Retention keeps it bounded.
+
+**Health.** `GET /health` returns 200 when the process is up.
+
+## API
+
+Ingest authenticates with `Authorization: Bearer <site key>`. Everything else uses the `ae_session` cookie set by login. Errors are `{"error": "…"}`.
+
+| Method & path | Notes |
+|---|---|
+| `POST /v1/ingest` | `{"events":[…]}`, 1–500 events. `202` with per-event `errors`, `401` bad key, `403` site mismatch, `503` buffer full |
+| `POST /v1/auth/register` | `{name, email, password}`, password 8–72 chars. Sets the cookie |
+| `POST /v1/auth/login` / `POST /v1/auth/logout` / `GET /v1/auth/me` | |
+| `GET /v1/sites`, `POST /v1/sites` | Creating a site returns its first ingest key (shown once) |
+| `DELETE /v1/sites/:site_id` | Soft delete and revoke its keys |
+| `GET /v1/api-keys`, `POST /v1/create-api-key`, `PUT /v1/revoke-api-key` | |
+| `GET /v1/sites/:site_id/overview` | Totals and timeseries. `?from&to` (RFC3339, ≤ 2 years), `&interval=hour\|day` |
+| `GET /v1/sites/:site_id/pages` · `sources` · `countries` · `devices` | Same range params, `&limit=1..1000`. `devices` takes `&by=device\|browser\|os` |
+| `GET /v1/sites/:site_id/realtime` | Last 5 minutes |
+| `GET /tracker.js`, `GET /health` | |
+
+Event fields: `visitor_id`, `session_id`, `event_name` (`page_view` or custom), `event_type`, `occurred_at` (RFC3339), `page_url`, `page_path`, optional `referrer`, `user_agent`, `properties`. `event_id` and `site_id` are filled in if missing.
+
+## Development
+
+DuckDB's Go driver uses cgo, so you need Go 1.26 and a C compiler:
+
+```sh
+CGO_ENABLED=1 go test -race ./...
+go run ./cmd/analytics serve
+cd dashboard && npm ci --legacy-peer-deps && npm run dev
+```
+
+- **Tests** need no services. DuckDB runs in memory and SQLite uses a temp file. They cover a session-correctness fixture (a session split across two writes still counts once, with exact bounce and duration), all-or-nothing batches, ring wraparound and concurrency, the flusher's retry-exactly-once behaviour, and an end-to-end HTTP test (ownership, deletion, logout).
+- **Windows:** MinGW fails to link DuckDB when the user path contains a space. Run Go inside `golang:1.26-bookworm` with the repo mounted instead.
+- `--legacy-peer-deps` is needed because `react-simple-maps` declares React ≤ 18.
+- CI (`.github/workflows/ci.yml`) runs vet, build, `go test -race`, golangci-lint, and a dashboard type-check and build.
+
+## Project layout
+
+```
+cmd/analytics/        serve, backup
 internal/
-  analytics/    - Canonical event schemas, validation, and normalization
-  auth/         - Public API key authentication & JWT authorization
-  config/       - Environment configuration and defaults
-  metrics/      - Prometheus metrics registry and transaction telemetry
-  query/        - Query API engine with in-Go HyperLogLog sketch merging
-  queue/        - Redis Streams client, micro-batcher, and XAUTOCLAIM watchdog
-  sketch/       - 14-bit HyperLogLog implementation and union merges
-  storage/      - V2 typed storage engine, COPY staging, LRU cache & advisory locks
-
-infra/
-  migrations/   - Versioned SQL migrations (000001 through 000009)
-  haproxy/      - HAProxy configuration for API load balancing
-
-tests/
-  e2e/          - Full E2E worker scaling, crash redelivery, and parity test harnesses
-  k6/           - k6 load generation scenarios (smoke, steady, step, spike, saturation)
-
-benchmarks/
-  E2E-SCALING.md - End-to-end benchmark results, saturation curves, and performance analysis
+  httpapi/            routes, cookie auth, ownership
+  ingest/             ring.go, ingest.go (handler, key cache), flusher.go
+  events/             schema.sql, store.go (writer), queries.go (stats)
+  meta/               schema.sql, meta.go (SQLite)
+  enrich/             UA, referrer, UTM, GeoIP
+  analytics/          event payload + validation
+  config/             flags > env > file > defaults
+sdk/tracker/          tracker.js (embedded)
+dashboard/            Flux, the Next.js dashboard
+tests/k6/             load tests
+docs/images/          screenshots
 ```
 
----
-
-## Benchmark Highlights (V1 vs V2)
-
-| Metric / Dimension | V1 Baseline | V2 Architecture | Result / Improvement |
-|:---|---:|---:|:---|
-| **Single-Worker Measured Throughput** | ~591 eps | **~9,097 eps** | **15.4× increase** (1,439% throughput gain) |
-| **Concurrency Scaling (3–5 workers)** | Deadlock cascade / loss | **8,400 – 8,700 eps** | **Stable** (0 deadlocks observed) |
-| **Event Loss Rate** | ~15% in failure run | **0.00% observed** | **Lossless across all tested runs** |
-| **WAL Rate per Event** | ~3.2 – 3.4 KB | **~0.81 – 0.82 KB** | **~75% lower write amplification** |
-| **API Ingestion p95 Latency** | 4.3 ms → 14.1 ms | **2.74 ms → 2.83 ms** | **Flat sub-3ms latency under load** |
-| **Realtime Query Duration** | Table scan | **0.19 ms (Index Scan)** | **Sub-millisecond on benchmark dataset** |
-| **Sustainable Write Ceiling** | ~591 eps | **~13,000 – 15,000 eps** | **PostgreSQL CPU saturation ceiling** |
-
-*See [`benchmarks/E2E-SCALING.md`](benchmarks/E2E-SCALING.md) for full benchmark methodology, saturation curves, and analysis.*
-
----
-
-## Getting Started
-
-### 1. Local Setup
-
-Copy the environment file:
-
-```bash
-cp .env.example .env
-```
-
-Start the entire system with Docker Compose:
-
-```bash
-docker compose up --build
-```
-
-### 2. Running Tests
-
-The test suite is structured into 3 distinct tiers:
-
-```powershell
-# Tier 1: In-memory Unit Tests (Fast, zero dependencies)
-powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Tier unit
-
-# Tier 2: Database & Redis Integration Tests
-powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Tier integration
-
-# Tier 3: Historical Analytics Parity Validation
-powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Tier parity
-
-# Tier 3: Full E2E Worker Scaling & Crash Redelivery Suite
-powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Tier e2e
-
-# Tier 3: Saturation Curve Benchmark (2K -> 20K EPS)
-powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1 -Tier saturation
-```
-
----
-
-## API Reference
-
-The API runs on port `8080` (or `:8081` when using HAProxy).
-
-### Ingest Endpoints (Requires `Authorization: Bearer <PUBLIC_API_KEY>`)
-
-* `POST /v1/ingest` — Batch event ingest (JSON array of events)
-* `POST /v1/events` — Single event ingest
-
-### Query Endpoints (Requires `Authorization: Bearer <JWT_TOKEN>`)
-
-* `GET /v1/sites/:site_id/overview` — Top-line metrics and time series
-* `GET /v1/sites/:site_id/realtime` — Real-time activity (trailing 30 minutes)
-* `GET /v1/sites/:site_id/pages` — Top page path performance
-* `GET /v1/sites/:site_id/sources` — Traffic referrer breakdown
-* `GET /v1/sites/:site_id/countries` — Geographic traffic breakdown
-
-### Operational Endpoints
-
-* `GET /health` — Service health and Redis connectivity
-* `GET /metrics` — Prometheus metrics registry
+The other files in `docs/` describe the previous Postgres/Redis design and are kept for history.

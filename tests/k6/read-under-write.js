@@ -16,10 +16,12 @@ export const options = {
 };
 
 export default function () {
-  const res = http.get(`${cfg.baseUrl}/v1/sites/${cfg.siteId}/realtime`, {
-    headers: {
-      Authorization: `Bearer ${cfg.apiKey}`,
-    },
+  // Stats need a login session: SESSION is the ae_session cookie value from the browser.
+  const to = new Date();
+  const from = new Date(to.getTime() - 30 * 24 * 3600 * 1000);
+  const range = `from=${from.toISOString()}&to=${to.toISOString()}`;
+  const res = http.get(`${cfg.baseUrl}/v1/sites/${cfg.siteId}/overview?${range}`, {
+    headers: { Cookie: `ae_session=${__ENV.SESSION}` },
   });
 
   check(res, {

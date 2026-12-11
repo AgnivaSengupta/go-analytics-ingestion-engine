@@ -86,20 +86,6 @@ func TestOccurredAtTimeParsesRFC3339(t *testing.T) {
 	}
 }
 
-func TestIdempotencyKey(t *testing.T) {
-	event := validEvent()
-	if got := event.IdempotencyKey(); got != "site_1|evt_1" {
-		t.Fatalf("expected site_1|evt_1, got %q", got)
-	}
-
-	// The boundary is scoped per site: the same event_id under a different
-	// site is a different event.
-	other := event
-	other.SiteID = "site_2"
-	if other.IdempotencyKey() == event.IdempotencyKey() {
-		t.Fatal("expected different sites to produce different idempotency keys")
-	}
-}
 
 func TestValidateAcceptsFullyValidEvent(t *testing.T) {
 	event := validEvent()

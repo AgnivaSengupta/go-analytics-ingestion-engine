@@ -81,16 +81,16 @@ export default function TopCountries({ countries }: TopCountriesProps) {
         </ComposableMap>
       </div>
 
-      <div className="bg-card rounded-md p-2 overflow-y-auto border border-border">
+      <div className="bg-card rounded-md p-2 max-h-[520px] overflow-y-auto border border-border">
         {countries.length === 0 ? (
           <p className="p-3 text-sm text-zinc-500">No country data for this range.</p>
         ) : (
             <>
-              <div className="flex items-center justify-between gap-3 rounded-md px-3 py-2 font-serif text-lg tracking-wider uppercase">
+              <div className="sticky top-0 z-10 flex items-center justify-between gap-3 rounded-md bg-card px-3 py-2 font-serif text-lg tracking-wider uppercase">
                 <h2 className="underline">Countries</h2>
                 <h2 className="underline">Visitors</h2>
               </div>
-              {countries.slice(0, 8).map((country) => (
+              {countries.map((country) => (
                 <div
                   key={country.country}
                   className="flex items-center justify-between gap-3 rounded-md px-4 py-2"

@@ -32,18 +32,6 @@ type Event struct {
 	Context       map[string]any `json:"context,omitempty"`
 }
 
-// IdempotencyKey returns the identity under which an event is admitted to
-// durable storage. (site_id, event_id) is the system's explicit idempotency
-// boundary: the canonical events table admits each key at most once
-// (UNIQUE(site_id, event_id) + INSERT ... ON CONFLICT DO NOTHING), and every
-// derived write — raw payload, visitors, sessions, aggregate work — is gated
-// on admission. Redelivering an event (queue retry, consumer crash,
-// XAUTOCLAIM recovery) therefore produces exactly the durable state of
-// delivering it once.
-func (e Event) IdempotencyKey() string {
-	return e.SiteID + "|" + e.EventID
-}
-
 func (e *Event) Normalize(now time.Time, fallbackIP, fallbackUA string, allowGeneratedEventID bool) error {
 	now = now.UTC()
 
@@ -148,10 +136,6 @@ func (e Event) OccurredAtTime() (time.Time, error) {
 	return parseRFC3339UTC(e.OccurredAt)
 }
 
-func (e Event) ReceivedAtTime() (time.Time, error) {
-	return parseRFC3339UTC(e.ReceivedAt)
-}
-
 func parseRFC3339UTC(value string) (time.Time, error) {
 	t, err := time.Parse(time.RFC3339, strings.TrimSpace(value))
 	if err != nil {
@@ -167,24 +151,3 @@ func generateEventID() (string, error) {
 	}
 	return "evt_" + hex.EncodeToString(b[:]), nil
 }
-
-// func NormalizeTimestampMillis(ts int64, now time.Time) int64 {
-// 	if ts <= 0 {
-// 		return now.UnixMilli()
-// 	}
-
-// 	// Older clients may still send seconds; normalize them to milliseconds.
-// 	if ts < 1_000_000_000_000 {
-// 		return ts * 1000
-// 	}
-
-// 	return ts
-// }
-
-// func EventTimeFromMillis(ts int64, fallback time.Time) time.Time {
-// 	if ts <= 0 {
-// 		return fallback.UTC()
-// 	}
-
-// 	return time.UnixMilli(ts).UTC()
-// }
