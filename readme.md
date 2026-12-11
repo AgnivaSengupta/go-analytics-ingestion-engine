@@ -1,4 +1,4 @@
-# Analytics Engine
+# Flux
 
 Self-hosted web analytics: **one Go binary, two embedded database files, no external services.**
 
@@ -62,7 +62,7 @@ The plain HTML version:
 ```html
 <script src="http://localhost:3000/tracker.js"></script>
 <script>
-  window.analytics = new AnalyticsEngine({ siteId: "…", apiKey: "…", endpoint: "http://localhost:3000/v1/ingest" });
+  window.analytics = new AnalyticsEngine({ siteId: "ï¿½", apiKey: "ï¿½", endpoint: "http://localhost:3000/v1/ingest" });
   analytics.trackPageView();
 </script>
 ```
